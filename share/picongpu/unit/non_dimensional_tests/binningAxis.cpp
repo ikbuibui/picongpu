@@ -706,6 +706,26 @@ TEST_CASE("SymlogAxisKernel::getBinIdx", "[axis][SymlogAxis][Kernel]")
     }
 }
 
+TEST_CASE("LinearAxis keeps values just below max in the last regular bin", "[axis][LinearAxis][Kernel]")
+{
+    auto const desc = createFunctorDescription<double>(identityFunctor, "test");
+    for(bool const overflow : {false, true})
+    {
+        CAPTURE(overflow);
+        auto const axis = axis::createLinear(axis::AxisSplitting(axis::Range{-1.0, 1.0}, 10, overflow), desc);
+        auto const kernel = axis.getAxisKernel();
+        auto const [valid, idx] = kernel.getBinIdx(std::nextafter(1.0, 0.0));
+        CHECK(valid);
+        CHECK(idx < axis.getNBins());
+        CHECK(idx == (overflow ? 10u : 9u));
+
+        auto const [maxValid, maxIdx] = kernel.getBinIdx(1.0);
+        CHECK(maxValid == overflow);
+        if(overflow)
+            CHECK(maxIdx == 11u);
+    }
+}
+
 TEST_CASE("LinearAxisKernel::getBinIdx", "[axis][LinearAxis][Kernel]")
 {
     SECTION("Double Type")

@@ -123,8 +123,12 @@ namespace picongpu
                                 }
                                 else
                                 {
-                                    // cast to bin index works like a floor
-                                    binIdx = (val - picRange.min) * scaling;
+                                    auto const coordinate = static_cast<double>((val - picRange.min) * scaling);
+                                    auto const regularBins = overflowEnabled ? nBins - 2u : nBins;
+                                    auto const lastBin = static_cast<double>(regularBins - 1u);
+                                    // Rounding near the upper edge can put an in-range value at regularBins.
+                                    binIdx = coordinate > 0.0 ? static_cast<uint32_t>(math::min(coordinate, lastBin))
+                                                              : 0u;
                                 }
                                 if(overflowEnabled)
                                 {
