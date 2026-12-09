@@ -24,9 +24,13 @@
 #include "picongpu/plugins/binning/axis/LogAxis.hpp"
 #include "picongpu/plugins/binning/axis/Symlog.hpp"
 
+#include <boost/multiprecision/cpp_int.hpp>
+
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <random>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -430,6 +434,61 @@ TEST_CASE("Linear integral bins handle wide spans exactly", "[axis][LinearAxis][
     CHECK(wide.getAxisKernel().getBinIdx(max / 7u) == std::pair{true, 0u});
     CHECK(wide.getAxisKernel().getBinIdx(max / 7u + 1u) == std::pair{true, 1u});
     CHECK(wide.getAxisKernel().getBinIdx(max - 1u) == std::pair{true, 6u});
+}
+
+TEST_CASE("Linear integral multipliers match exact wide division", "[axis][LinearAxis][Kernel]")
+{
+    using boost::multiprecision::uint128_t;
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    constexpr auto split = uint64_t{1} << 32;
+    constexpr auto half = uint64_t{1} << 63;
+    constexpr auto maxBins = std::numeric_limits<uint32_t>::max() - 2u;
+    constexpr std::array<uint64_t, 13>
+        spans{1, 3, 7, 65535, 65536, 65537, split - 1, split, split + 1, half - 1, half, max - 1, max};
+    std::mt19937_64 random{42};
+    auto const check = [&]<typename T>(uint64_t span, uint32_t bins)
+    {
+        using Kernel = typename axis::LinearAxis<T, decltype(identityFunctor)>::LinearAxisKernel;
+        // Construct just the kernel so very large bin counts don't allocate an edge table.
+        auto const range = axis::Range{T{0}, static_cast<T>(span)};
+        auto const kernel = Kernel(identityFunctor, axis::AxisSplitting(range, bins), {});
+        CAPTURE(span, bins);
+        auto const checkValue = [&](uint64_t diff)
+        {
+            CAPTURE(diff);
+            auto const expected = static_cast<uint32_t>((uint128_t{diff} * bins) / span);
+            CHECK(kernel.getBinIdx(static_cast<T>(diff)) == std::pair{true, expected + 1u});
+        };
+        checkValue(0);
+        checkValue(span - 1);
+        CHECK(kernel.getBinIdx(static_cast<T>(span)) == std::pair{true, bins + 1u});
+        // Probe both sides of exact and nonintegral interior edges.
+        for(auto const bin : {1u, bins / 2u, bins - 1u})
+        {
+            auto const edge = static_cast<uint64_t>((uint128_t{bin} * span + bins - 1) / bins);
+            if(edge > 0)
+                checkValue(edge - 1);
+            if(edge < span)
+                checkValue(edge);
+        }
+        for(unsigned sample = 0; sample < 16; ++sample)
+            checkValue(random() % span);
+    };
+    for(auto const span : spans)
+    {
+        for(auto const bins : {1u, 3u, 7u, 65536u, maxBins})
+        {
+            check.operator()<uint64_t>(span, bins);
+            if(span < split)
+                check.operator()<uint32_t>(span, bins);
+        }
+    }
+    for(unsigned sample = 0; sample < 64; ++sample)
+    {
+        auto const span = random() | 1u;
+        auto const bins = 1u + static_cast<uint32_t>(random() % maxBins);
+        check.operator()<uint64_t>(span, bins);
+    }
 }
 
 TEST_CASE("Log axes preserve narrow spans and avoid overflowing wide ratios", "[axis][LogAxis][Kernel]")
