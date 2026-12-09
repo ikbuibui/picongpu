@@ -94,6 +94,17 @@ namespace picongpu
 
             namespace detail
             {
+                // Only use a reciprocal when it is representable without overflow or subnormal rounding.
+                template<typename T>
+                T normalReciprocalOrZero(T value)
+                {
+                    auto const inverse = 1.0 / static_cast<double>(value);
+                    auto const magnitude = std::abs(inverse);
+                    if(!(magnitude >= std::numeric_limits<T>::min() && magnitude <= std::numeric_limits<T>::max()))
+                        return T{0};
+                    return static_cast<T>(inverse);
+                }
+
                 // The next larger floating-point value may already be outside uint32_t's range.
                 // Compute the cutoff on the host without rounding nBins in the comparison.
                 template<typename T>

@@ -473,6 +473,38 @@ TEST_CASE("Symlog edges and indices stay finite for extreme ratios", "[axis][Sym
     CHECK(kernel.getBinIdx(-1e100) == std::pair{true, 1u});
 }
 
+TEST_CASE("LogAxis handles a non-exact reciprocal and an overflowing reciprocal", "[axis][LogAxis][Kernel]")
+{
+    auto const desc = createFunctorDescription<float>(identityFunctor, "test");
+    auto const regular
+        = axis::createLog(axis::AxisSplitting(axis::Range{3.0f, 300.0f}, 4, false), desc).getAxisKernel();
+    CHECK(regular.getBinIdx(6.0f) == std::pair{true, 0u});
+    CHECK(regular.getBinIdx(15.0f) == std::pair{true, 1u});
+    CHECK(regular.getBinIdx(45.0f) == std::pair{true, 2u});
+    CHECK(regular.getBinIdx(150.0f) == std::pair{true, 3u});
+
+    constexpr auto small = std::numeric_limits<float>::min() / 16.0f;
+    auto const split = axis::AxisSplitting(axis::Range{small, 1024.0f * small}, 4, false);
+    auto const fallback = axis::createLog(split, desc).getAxisKernel();
+    CHECK(fallback.getBinIdx(40.0f * small) == std::pair{true, 2u});
+}
+
+TEST_CASE("SymlogAxis handles reciprocal multiplication and division in both regions", "[axis][SymlogAxis][Kernel]")
+{
+    auto const desc = createFunctorDescription<float>(identityFunctor, "test");
+    // 1 / 3 is inexact in float; the smaller threshold has no finite float reciprocal.
+    for(auto const threshold : {3.0f, std::numeric_limits<float>::min() / 16.0f})
+    {
+        CAPTURE(threshold);
+        auto const split = axis::AxisSplitting(axis::Range{-100.0f * threshold, 100.0f * threshold}, 8, false);
+        auto const kernel = axis::createSymlog(split, threshold, desc).getAxisKernel();
+        CHECK(kernel.getBinIdx(-10.0f * threshold) == std::pair{true, 1u});
+        CHECK(kernel.getBinIdx(-0.5f * threshold) == std::pair{true, 3u});
+        CHECK(kernel.getBinIdx(0.5f * threshold) == std::pair{true, 4u});
+        CHECK(kernel.getBinIdx(10.0f * threshold) == std::pair{true, 6u});
+    }
+}
+
 TEST_CASE("LogAxis keeps values just below max in the last regular bin", "[axis][LogAxis][Kernel]")
 {
     auto const desc = createFunctorDescription<double>(identityFunctor, "test");

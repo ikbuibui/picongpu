@@ -128,6 +128,7 @@ namespace picongpu::plugins::binning::axis
             {
                 ScalingType yMin;
                 ScalingType scale;
+                ScalingType inverseThreshold;
                 ScalingType logThreshold;
                 bool useLogDifference;
             };
@@ -156,12 +157,20 @@ namespace picongpu::plugins::binning::axis
                 if(!std::isfinite(scale) || scale > std::numeric_limits<ScalingType>::max()
                    || !(static_cast<ScalingType>(yMin) < static_cast<ScalingType>(yMax)))
                     throw std::domain_error("Symlog axis range or scale is not representable in PIC units");
-                auto const widestRatio = std::max(std::abs(min), std::abs(max)) / threshold;
+                auto const maxMagnitude = static_cast<ScalingType>(std::max(std::abs(min), std::abs(max)));
+                auto const useLogDifference
+                    = static_cast<double>(maxMagnitude) / threshold > std::numeric_limits<ScalingType>::max();
+                auto inverseThreshold = detail::normalReciprocalOrZero(threshold);
+                // The linear core can still use the reciprocal when the tails use a log difference.
+                if(!useLogDifference && !std::isfinite(maxMagnitude * inverseThreshold))
+                    inverseThreshold = ScalingType{0};
                 return {
                     static_cast<ScalingType>(yMin),
                     static_cast<ScalingType>(scale),
-                    static_cast<ScalingType>(std::log(static_cast<double>(threshold))),
-                    widestRatio > std::numeric_limits<ScalingType>::max()};
+                    inverseThreshold,
+                    useLogDifference ? static_cast<ScalingType>(std::log(static_cast<double>(threshold)))
+                                     : ScalingType{0},
+                    useLogDifference};
             }
 
             SymlogAxisKernel(
@@ -179,17 +188,17 @@ namespace picongpu::plugins::binning::axis
             {
             }
 
-            /**
-             * Kernel-side symlog transform
-             */
             ALPAKA_FN_HOST_ACC ScalingType symlogTransformKernel(ScalingType val) const
             {
-                auto const absVal = math::abs(val);
-                if(absVal <= linearThresholdPIC)
-                    return val / linearThresholdPIC;
-                auto const logRatio = binning.useLogDifference ? math::log(absVal) - binning.logThreshold
-                                                               : math::log(absVal / linearThresholdPIC);
-                return math::copysign(ScalingType{1} + logRatio, val);
+                auto const inCore = math::abs(val) <= linearThresholdPIC;
+                if(!inCore && binning.useLogDifference)
+                    return math::copysign(ScalingType{1} + (math::log(math::abs(val)) - binning.logThreshold), val);
+
+                auto const normalized = binning.inverseThreshold != ScalingType{0} ? val * binning.inverseThreshold
+                                                                                   : val / linearThresholdPIC;
+                if(inCore)
+                    return normalized;
+                return math::copysign(ScalingType{1} + math::log(math::abs(normalized)), val);
             }
 
             template<typename... Args>
