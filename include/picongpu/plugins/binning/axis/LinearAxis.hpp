@@ -23,7 +23,10 @@
 #include "picongpu/plugins/binning/axis/Axis.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -50,12 +53,10 @@ namespace picongpu
                 {
                     // user_nBins+1 edges
                     binEdges.reserve(axisSplit.nBins + 1);
-                    auto const binWidth
-                        = static_cast<double>(axisSplit.m_range.getRange() / static_cast<double>(axisSplit.nBins));
+                    auto const min = static_cast<double>(axisSplit.m_range.min);
+                    auto const max = static_cast<double>(axisSplit.m_range.max);
                     for(size_t i = 0; i <= axisSplit.nBins; i++)
-                    {
-                        binEdges.emplace_back(axisSplit.m_range.min + i * binWidth);
-                    }
+                        binEdges.emplace_back(std::lerp(min, max, static_cast<double>(i) / axisSplit.nBins));
                 }
 
             public:
@@ -69,29 +70,87 @@ namespace picongpu
                      * Range in PIC units
                      */
                     Range<T_Attribute> picRange;
-                    /** Number of bins in range, including overflow bins */
-                    uint32_t nBins;
-                    /** For integral types = axSplit.nBins (EXCLUDING overflow bins)
-                     * for floating point types = axSplit.nBins/picRange.getRange()
-                     */
-                    T_Attribute scaling;
-                    /** Enable or disable allocation of extra bins for out of range particles*/
+                    uint32_t regularBins;
                     bool overflowEnabled;
 
-                    constexpr LinearAxisKernel(
+                    struct FloatingBinning
+                    {
+                        T_Attribute scale;
+                        T_Attribute cutoff;
+                    };
+
+                    struct IntegerBinning
+                    {
+                        uint64_t span;
+                        uint64_t maxDiffWithProduct;
+                    };
+
+                    using Binning
+                        = std::conditional_t<std::is_integral_v<T_Attribute>, IntegerBinning, FloatingBinning>;
+                    Binning binning;
+
+                    static Binning makeBinning(Range<T_Attribute> const& range, uint32_t bins)
+                    {
+                        if constexpr(std::is_integral_v<T_Attribute>)
+                            return {
+                                static_cast<uint64_t>(range.max) - static_cast<uint64_t>(range.min),
+                                std::numeric_limits<uint64_t>::max() / bins};
+                        else
+                        {
+                            auto const span = static_cast<double>(range.max) - range.min;
+                            auto const scale = static_cast<double>(bins) / span;
+                            if(!std::isfinite(range.min) || !std::isfinite(range.max)
+                               || span > std::numeric_limits<T_Attribute>::max()
+                               || scale > std::numeric_limits<T_Attribute>::max())
+                                throw std::domain_error(
+                                    "Linear axis range or scale is not representable in PIC units");
+                            return {static_cast<T_Attribute>(scale), detail::regularBinCutoff<T_Attribute>(bins)};
+                        }
+                    }
+
+                    LinearAxisKernel(
                         T_AttrFunctor const& attrFunc,
                         AxisSplitting<T_Attribute> const& axisSplit,
                         std::array<double, numUnits> const& unitsArr)
                         : getAttributeValue{attrFunc}
                         , picRange{toPICUnits(axisSplit.m_range.min, unitsArr), toPICUnits(axisSplit.m_range.max, unitsArr)}
-                        , nBins{axisSplit.enableOverflowBins ? axisSplit.nBins + 2 : axisSplit.nBins}
-                        , scaling{static_cast<T_Attribute>(axisSplit.nBins)}
+                        , regularBins{axisSplit.nBins}
                         , overflowEnabled{axisSplit.enableOverflowBins}
+                        , binning{makeBinning(picRange, regularBins)}
                     {
-                        if constexpr(std::is_floating_point_v<T_Attribute>)
+                    }
+
+                    // Exact floor(diff * regularBins / span) for large 64-bit spans, without
+                    // a 128-bit product on the device. Here 0 <= diff < span.
+                    HDINLINE uint32_t wideIntegerBin(uint64_t diff) const
+                    {
+                        uint64_t remainder = 0;
+                        uint32_t quotient = 0;
+                        auto const span = binning.span;
+                        for(int bit = 31; bit >= 0; --bit)
                         {
-                            scaling /= picRange.getRange();
+                            quotient <<= 1;
+                            // Double the partial product, reducing the remainder before it can wrap.
+                            if(remainder >= span - remainder)
+                            {
+                                remainder -= span - remainder;
+                                ++quotient;
+                            }
+                            else
+                                remainder += remainder;
+
+                            if((regularBins >> bit) & 1u)
+                            {
+                                if(remainder >= span - diff)
+                                {
+                                    remainder -= span - diff;
+                                    ++quotient;
+                                }
+                                else
+                                    remainder += diff;
+                            }
                         }
+                        return quotient;
                     }
 
                     template<typename... Args>
@@ -103,50 +162,26 @@ namespace picongpu
                             std::is_same<decltype(val), T_Attribute>::value,
                             "The return type of the axisAttributeFunctor should be the same as the type of Axis "
                             "min/max ");
-                        uint32_t binIdx = 0;
-                        // @todo check if disableBinning is better
-                        bool enableBinning = overflowEnabled;
-                        // @todo check for optimizations here
-                        if(val >= picRange.min)
-                        {
-                            if(val < picRange.max)
-                            {
-                                if constexpr(std::is_integral_v<T_Attribute>)
-                                {
-                                    // using only integer operations
-                                    using PromotedType
-                                        = std::conditional_t<std::is_signed_v<T_Attribute>, int64_t, uint64_t>;
+                        if(!(val >= picRange.min && val < picRange.max))
+                            return detail::outOfRangeBin(val, picRange, regularBins, overflowEnabled);
 
-                                    PromotedType const diff = val - picRange.min;
-                                    PromotedType const scaled_diff = diff * scaling;
-                                    binIdx = scaled_diff / picRange.getRange();
-                                }
-                                else
-                                {
-                                    auto const coordinate = static_cast<double>((val - picRange.min) * scaling);
-                                    auto const regularBins = overflowEnabled ? nBins - 2u : nBins;
-                                    auto const lastBin = static_cast<double>(regularBins - 1u);
-                                    // Rounding near the upper edge can put an in-range value at regularBins.
-                                    binIdx = coordinate > 0.0 ? static_cast<uint32_t>(math::min(coordinate, lastBin))
-                                                              : 0u;
-                                }
-                                if(overflowEnabled)
-                                {
-                                    // shift for 0th overflow bin
-                                    ++binIdx;
-                                    // binning is always done for all vals if overflow bins are enabled
-                                }
-                                else
-                                {
-                                    // no shift required
-                                    // val is in range, so enable binning
-                                    enableBinning = true;
-                                }
+                        auto const offset = static_cast<uint32_t>(overflowEnabled);
+                        if constexpr(std::is_integral_v<T_Attribute>)
+                        {
+                            // Unsigned subtraction represents the full nonnegative distance, even across zero.
+                            auto const diff = static_cast<uint64_t>(val) - static_cast<uint64_t>(picRange.min);
+                            if constexpr(sizeof(T_Attribute) == sizeof(uint64_t))
+                            {
+                                if(diff > binning.maxDiffWithProduct)
+                                    return {true, wideIntegerBin(diff) + offset};
                             }
-                            else
-                                binIdx = nBins - 1;
+                            return {true, static_cast<uint32_t>((diff * regularBins) / binning.span) + offset};
                         }
-                        return {enableBinning, binIdx};
+                        else
+                        {
+                            auto const coordinate = (val - picRange.min) * binning.scale;
+                            return {true, detail::regularBin(coordinate, binning.cutoff, regularBins) + offset};
+                        }
                     }
                 };
 
@@ -175,7 +210,7 @@ namespace picongpu
 
                 constexpr uint32_t getNBins() const
                 {
-                    return lAK.nBins;
+                    return lAK.regularBins + (lAK.overflowEnabled ? 2u : 0u);
                 }
 
                 double getUnitConversion() const

@@ -22,11 +22,12 @@
 #include "picongpu/plugins/binning/UnitConversion.hpp"
 #include "picongpu/plugins/binning/axis/Axis.hpp"
 
-#include <pmacc/memory/buffers/HostDeviceBuffer.hpp>
+#include <pmacc/math/math.hpp>
 
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -51,16 +52,45 @@ namespace picongpu
             template<typename T_Attribute, typename T_AttrFunctor>
             class LogAxis
             {
-                // Depends on other class members being initialized
+                static constexpr double log2e = 1.4426950408889634074;
+
+                static bool narrowRange(double ratio)
+                {
+                    return ratio >= 0.875 && ratio <= 1.125;
+                }
+
+                static double logSpan(double min, double max)
+                {
+                    auto const ratio = max / min;
+                    if(narrowRange(ratio))
+                        return std::log1p((max - min) / min) * log2e;
+                    if(std::isnormal(ratio))
+                        return std::log2(ratio);
+                    return std::log2(std::abs(max)) - std::log2(std::abs(min));
+                }
+
                 void initBinEdges()
                 {
                     binEdges.reserve(axisSplit.nBins + 1);
-                    double edge = axisSplit.m_range.min;
-                    for(size_t i = 0; i <= axisSplit.nBins; i++)
+                    auto const min = static_cast<double>(axisSplit.m_range.min);
+                    auto const max = static_cast<double>(axisSplit.m_range.max);
+                    auto const span = logSpan(min, max);
+                    auto const ratio = max / min;
+                    auto const log2AbsMin = std::log2(std::abs(min));
+                    binEdges.emplace_back(min);
+                    for(size_t i = 1; i < axisSplit.nBins; ++i)
                     {
+                        auto const x = (static_cast<double>(i) / axisSplit.nBins) * span;
+                        double edge;
+                        if(narrowRange(ratio))
+                            edge = std::fma(min, std::expm1(x / log2e), min);
+                        else if(std::isnormal(ratio))
+                            edge = min * std::exp2(x);
+                        else
+                            edge = std::copysign(std::exp2(log2AbsMin + x), min);
                         binEdges.emplace_back(edge);
-                        edge = edge * geomFactor;
                     }
+                    binEdges.emplace_back(max);
                 }
 
             public:
@@ -102,28 +132,72 @@ namespace picongpu
                     Range<T_Attribute> picRange;
                     /** Enable or disable allocation of extra bins for out of range particles*/
                     bool overflowEnabled;
-                    /** Number of bins including underflow and overflow */
-                    uint32_t nBins;
-                    ScalingType scaling;
+                    uint32_t regularBins;
+                    ScalingType cutoff;
 
-                    static ScalingType getScaling(Range<T_Attribute> const& range, uint32_t regularBins)
+                    enum class LogMode : uint8_t
                     {
-                        if(!(range.min > 0 || range.max < 0) || !std::isfinite(range.min) || !std::isfinite(range.max))
+                        Ratio,
+                        Relative,
+                        Difference
+                    };
+
+                    struct Binning
+                    {
+                        ScalingType scale;
+                        ScalingType log2AbsMin;
+                        LogMode mode;
+                    };
+
+                    Binning binning;
+
+                    static Binning makeBinning(Range<T_Attribute> const& range, uint32_t bins)
+                    {
+                        auto const min = static_cast<double>(range.min);
+                        auto const max = static_cast<double>(range.max);
+                        if(!(min > 0 || max < 0) || !std::isfinite(min) || !std::isfinite(max))
                             throw std::domain_error("Log axis range must be finite and must not include zero");
-                        return static_cast<ScalingType>(regularBins)
-                               / std::log2(static_cast<ScalingType>(range.max) / range.min);
+                        auto const span = logSpan(min, max);
+                        auto const scale = static_cast<double>(bins) / span;
+                        if(!std::isfinite(scale) || std::abs(scale) > std::numeric_limits<ScalingType>::max()
+                           || !(static_cast<ScalingType>(min) < static_cast<ScalingType>(max)))
+                            throw std::domain_error("Log axis range or scale is not representable in PIC units");
+
+                        auto const ratio = max / min;
+                        auto const mode = narrowRange(ratio) ? LogMode::Relative
+                                          : (ratio < std::numeric_limits<ScalingType>::min()
+                                             || ratio > std::numeric_limits<ScalingType>::max())
+                                              ? LogMode::Difference
+                                              : LogMode::Ratio;
+                        return {
+                            static_cast<ScalingType>(scale),
+                            static_cast<ScalingType>(std::log2(std::abs(min))),
+                            mode};
                     }
 
-                    constexpr LogAxisKernel(
+                    LogAxisKernel(
                         T_AttrFunctor const& attrFunc,
                         AxisSplitting<T_Attribute> const& axisSplit,
                         std::array<double, numUnits> const& unitsArr)
                         : getAttributeValue{attrFunc}
                         , picRange{toPICUnits(axisSplit.m_range.min, unitsArr), toPICUnits(axisSplit.m_range.max, unitsArr)}
                         , overflowEnabled{axisSplit.enableOverflowBins}
-                        , nBins{overflowEnabled ? axisSplit.nBins + 2 : axisSplit.nBins}
-                        , scaling{getScaling(picRange, axisSplit.nBins)}
+                        , regularBins{axisSplit.nBins}
+                        , cutoff{detail::regularBinCutoff<ScalingType>(regularBins)}
+                        , binning{makeBinning(picRange, regularBins)}
                     {
+                    }
+
+                    ALPAKA_FN_HOST_ACC ScalingType logRatio(ScalingType value) const
+                    {
+                        auto const min = static_cast<ScalingType>(picRange.min);
+                        if(binning.mode == LogMode::Ratio)
+                            return math::log2(value / min);
+                        if(binning.mode == LogMode::Difference)
+                            return math::log2(math::abs(value)) - binning.log2AbsMin;
+                        // Form the relative displacement directly when the axis is narrow: rounding
+                        // value / min to 1 can otherwise swallow even several bins.
+                        return std::log1p((value - min) / min) * static_cast<ScalingType>(log2e);
                     }
 
                     template<typename... Args>
@@ -136,48 +210,18 @@ namespace picongpu
                             "The return type of the axisAttributeFunctor should be the same as the type of Axis "
                             "min/max ");
 
-                        uint32_t binIdx = 0;
-                        // @todo check if disableBinning is better
-                        bool enableBinning = overflowEnabled;
+                        if(!(val >= picRange.min && val < picRange.max))
+                            return detail::outOfRangeBin(val, picRange, regularBins, overflowEnabled);
 
-                        // @todo check for optimizations here
-                        if(val >= picRange.min)
-                        {
-                            if(val < picRange.max)
-                            {
-                                /** we know min and max have the same sign, and since val is between them it also has
-                                 * the same sign
-                                 */
-                                auto const x = math::log2(static_cast<ScalingType>(val) / picRange.min);
-                                auto const coordinate = static_cast<double>(x * scaling);
-                                auto const regularBins = overflowEnabled ? nBins - 2u : nBins;
-                                auto const lastBin = static_cast<double>(regularBins - 1u);
-                                // Clamp before casting, in case the logarithm rounded up near picRange.max.
-                                binIdx = coordinate > 0.0 ? static_cast<uint32_t>(math::min(coordinate, lastBin)) : 0u;
-
-                                if(overflowEnabled)
-                                {
-                                    // shift for 0th overflow bin
-                                    ++binIdx;
-                                    // binning is always done for all vals if overflow bins are enabled
-                                }
-                                else
-                                {
-                                    // no shift required
-                                    // val is in range, so enable binning
-                                    enableBinning = true;
-                                }
-                            }
-                            else
-                                binIdx = nBins - 1;
-                        }
-                        return {enableBinning, binIdx};
+                        auto const coordinate = logRatio(static_cast<ScalingType>(val)) * binning.scale;
+                        return {
+                            true,
+                            detail::regularBin(coordinate, cutoff, regularBins)
+                                + static_cast<uint32_t>(overflowEnabled)};
                     }
                 };
 
                 LogAxisKernel lAK;
-                // Geometric factor (unitless)
-                double geomFactor;
 
                 LogAxis(
                     AxisSplitting<T_Attribute> axSplit,
@@ -188,16 +232,13 @@ namespace picongpu
                     , label{label}
                     , units{unit_arr}
                     , lAK{attrFunctor, axisSplit, unit_arr}
-                    , geomFactor{std::pow(
-                          static_cast<double>(axisSplit.m_range.max) / axisSplit.m_range.min,
-                          1.0 / static_cast<double>(axSplit.nBins))}
                 {
                     initBinEdges();
                 }
 
                 constexpr uint32_t getNBins() const
                 {
-                    return lAK.nBins;
+                    return lAK.regularBins + (lAK.overflowEnabled ? 2u : 0u);
                 }
 
                 double getUnitConversion() const

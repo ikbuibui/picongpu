@@ -25,6 +25,7 @@
 #include "picongpu/plugins/binning/axis/Symlog.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -344,6 +345,132 @@ void runBinIdxTests(TKernel const& kernel, std::vector<BinIdxTestCase<TValue>> c
             }
         }
     }
+}
+
+TEST_CASE("Floating axes reject NaNs and keep endpoint bins distinct", "[axis][Kernel]")
+{
+    auto const desc = createFunctorDescription<float>(identityFunctor, "test");
+    auto const inf = std::numeric_limits<float>::infinity();
+    auto const nan = std::numeric_limits<float>::quiet_NaN();
+    for(bool const overflow : {false, true})
+    {
+        CAPTURE(overflow);
+        auto const split = axis::AxisSplitting(axis::Range{1.0f, 16.0f}, 4, overflow);
+        auto const check = [&](auto const& histogramAxis)
+        {
+            auto const kernel = histogramAxis.getAxisKernel();
+            CHECK(kernel.getBinIdx(nan).first == false);
+            CHECK(kernel.getBinIdx(-inf) == std::pair{overflow, 0u});
+            CHECK(kernel.getBinIdx(inf).first == overflow);
+            CHECK(kernel.getBinIdx(1.0f) == std::pair{true, overflow ? 1u : 0u});
+            CHECK(kernel.getBinIdx(std::nextafter(16.0f, 1.0f)) == std::pair{true, overflow ? 4u : 3u});
+            CHECK(kernel.getBinIdx(16.0f) == std::pair{overflow, overflow ? 5u : 0u});
+        };
+        check(axis::createLinear(split, desc));
+        check(axis::createLog(split, desc));
+        check(axis::createSymlog(split, 2.0, desc));
+    }
+}
+
+TEST_CASE("Regular-bin clamping does not round large integer limits up", "[axis][Kernel]")
+{
+    constexpr uint32_t firstInexact = (1u << std::numeric_limits<float>::digits) + 1u;
+    auto const check = [](uint32_t bins, float inRange)
+    {
+        auto const cutoff = axis::detail::regularBinCutoff<float>(bins);
+        CHECK(static_cast<double>(cutoff) < static_cast<double>(bins));
+        CHECK(axis::detail::regularBin(inRange, cutoff, bins) == static_cast<uint32_t>(inRange));
+        CHECK(
+            axis::detail::regularBin(std::nextafter(cutoff, std::numeric_limits<float>::infinity()), cutoff, bins)
+            == bins - 1u);
+    };
+    check(firstInexact, static_cast<float>(firstInexact - 1u));
+    check(firstInexact + 2u, static_cast<float>(firstInexact + 1u));
+    check(std::numeric_limits<uint32_t>::max() - 2u, 4294967040.0f);
+}
+
+TEST_CASE("Linear and symlog axes reject infinite bounds", "[axis][Edges]")
+{
+    auto const desc = createFunctorDescription<double>(identityFunctor, "test");
+    auto const split = axis::AxisSplitting(axis::Range{-1.0, std::numeric_limits<double>::infinity()}, 4);
+    CHECK_THROWS_AS(axis::createLinear(split, desc), std::domain_error);
+    CHECK_THROWS_AS(axis::createSymlog(split, 1.0, desc), std::domain_error);
+}
+
+TEST_CASE("Linear integral bins handle wide spans exactly", "[axis][LinearAxis][Kernel]")
+{
+    auto const checkSigned = []<typename T>()
+    {
+        constexpr auto min = std::numeric_limits<T>::min();
+        constexpr auto max = std::numeric_limits<T>::max();
+        auto const desc = createFunctorDescription<T>(identityFunctor, "test");
+        auto const histogramAxis = axis::createLinear(axis::AxisSplitting(axis::Range{min, max}, 4, false), desc);
+        auto const kernel = histogramAxis.getAxisKernel();
+        CHECK(kernel.getBinIdx(T{-1}) == std::pair{true, 1u});
+        CHECK(kernel.getBinIdx(T{0}) == std::pair{true, 2u});
+        CHECK(kernel.getBinIdx(static_cast<T>(max - 1)) == std::pair{true, 3u});
+        CHECK(kernel.getBinIdx(max).first == false);
+        auto const edges = histogramAxis.getBinEdgesSI();
+        CHECK(edges.front() == static_cast<double>(min));
+        CHECK(edges.back() == static_cast<double>(max));
+    };
+    checkSigned.operator()<int32_t>();
+    checkSigned.operator()<int64_t>();
+
+    auto const desc = createFunctorDescription<uint64_t>(identityFunctor, "test");
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    auto const kernel
+        = axis::createLinear(axis::AxisSplitting(axis::Range{max - 100u, max}, 4, false), desc).getAxisKernel();
+    CHECK(kernel.getBinIdx(max - 75u) == std::pair{true, 1u});
+    CHECK(kernel.getBinIdx(max - 1u) == std::pair{true, 3u});
+    CHECK(kernel.getBinIdx(max).first == false);
+
+    auto const wide = axis::createLinear(axis::AxisSplitting(axis::Range{uint64_t{0}, max}, 7, false), desc);
+    // max is not divisible by seven; ceil(max / 7) is the first integer in bin one.
+    CHECK(wide.getAxisKernel().getBinIdx(max / 7u) == std::pair{true, 0u});
+    CHECK(wide.getAxisKernel().getBinIdx(max / 7u + 1u) == std::pair{true, 1u});
+    CHECK(wide.getAxisKernel().getBinIdx(max - 1u) == std::pair{true, 6u});
+}
+
+TEST_CASE("Log axes preserve narrow spans and avoid overflowing wide ratios", "[axis][LogAxis][Kernel]")
+{
+    auto const desc = createFunctorDescription<float>(identityFunctor, "test");
+    auto const u1 = std::nextafter(1.5f, 2.0f);
+    auto const u2 = std::nextafter(u1, 2.0f);
+    auto const narrow = axis::createLog(axis::AxisSplitting(axis::Range{1.5f, u2}, 3, false), desc);
+    CHECK(narrow.getAxisKernel().getBinIdx(u1) == std::pair{true, 1u});
+
+    auto const wide = axis::createLog(axis::AxisSplitting(axis::Range{1e-25f, 1e25f}, 5, false), desc);
+    auto const negative = axis::createLog(axis::AxisSplitting(axis::Range{-1e25f, -1e-25f}, 5, false), desc);
+    CHECK(wide.getAxisKernel().getBinIdx(1.0f) == std::pair{true, 2u});
+    CHECK(negative.getAxisKernel().getBinIdx(-1.0f) == std::pair{true, 2u});
+
+    auto const doubleDesc = createFunctorDescription<double>(identityFunctor, "test");
+    auto const extreme = axis::createLog(axis::AxisSplitting(axis::Range{1e-300, 1e300}, 3, false), doubleDesc);
+    auto const edges = extreme.getBinEdgesSI();
+    CHECK(edges.front() == 1e-300);
+    CHECK(edges[1] == Catch::Approx(1e-100));
+    CHECK(edges[2] == Catch::Approx(1e100));
+    CHECK(edges.back() == 1e300);
+    CHECK(extreme.getAxisKernel().getBinIdx(1.0) == std::pair{true, 1u});
+}
+
+TEST_CASE("Symlog edges and indices stay finite for extreme ratios", "[axis][SymlogAxis][Kernel]")
+{
+    auto const desc = createFunctorDescription<double>(identityFunctor, "test");
+    auto const split = axis::AxisSplitting(axis::Range{-1e300, 1e300}, 10, false);
+    auto const symlog = axis::createSymlog(split, 1e-250, desc);
+    auto const edges = symlog.getBinEdgesSI();
+    CHECK(edges.front() == -1e300);
+    CHECK(edges.back() == 1e300);
+    for(size_t i = 1; i < edges.size(); ++i)
+    {
+        CHECK(std::isfinite(edges[i]));
+        CHECK(edges[i] > edges[i - 1]);
+    }
+    auto const kernel = symlog.getAxisKernel();
+    CHECK(kernel.getBinIdx(1e100) == std::pair{true, 8u});
+    CHECK(kernel.getBinIdx(-1e100) == std::pair{true, 1u});
 }
 
 TEST_CASE("LogAxis keeps values just below max in the last regular bin", "[axis][LogAxis][Kernel]")

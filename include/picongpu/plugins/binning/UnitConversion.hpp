@@ -71,8 +71,10 @@ namespace picongpu
                 {
                     PMACC_VERIFY(dim == 0.0);
                 }
-            };
-            return static_cast<T>(static_cast<double>(varSI) / getConversionFactor(myDimension));
+                return varSI;
+            }
+            else
+                return static_cast<T>(static_cast<double>(varSI) / getConversionFactor(myDimension));
         }
 
         template<typename T>

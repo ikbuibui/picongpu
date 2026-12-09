@@ -24,6 +24,7 @@
 #include <pmacc/verify.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -90,6 +91,45 @@ namespace picongpu
                     return m_range.getRange();
                 }
             };
+
+            namespace detail
+            {
+                // The next larger floating-point value may already be outside uint32_t's range.
+                // Compute the cutoff on the host without rounding nBins in the comparison.
+                template<typename T>
+                T regularBinCutoff(uint32_t nBins)
+                {
+                    auto const rounded = static_cast<T>(nBins);
+                    return static_cast<double>(rounded) < static_cast<double>(nBins) ? rounded
+                                                                                     : std::nextafter(rounded, T{0});
+                }
+
+                template<typename T>
+                HDINLINE uint32_t regularBin(T coordinate, T cutoff, uint32_t nBins)
+                {
+                    if(!(coordinate > T{0}))
+                        return 0u;
+                    return coordinate <= cutoff ? static_cast<uint32_t>(coordinate) : nBins - 1u;
+                }
+
+                template<typename T>
+                HDINLINE std::pair<bool, uint32_t> outOfRangeBin(
+                    T value,
+                    Range<T> const& range,
+                    uint32_t nBins,
+                    bool overflowEnabled)
+                {
+                    if(overflowEnabled)
+                    {
+                        if(value < range.min)
+                            return {true, 0u};
+                        if(value >= range.max)
+                            return {true, nBins + 1u};
+                    }
+                    // NaNs are not underflow samples.
+                    return {false, 0u};
+                }
+            } // namespace detail
 
             // how to check if particle has this attribute? throw error at compile time
             // Overflow bins is the resposibilty of the axis implementation. Make nBins = user_defined_n_bins + 2
