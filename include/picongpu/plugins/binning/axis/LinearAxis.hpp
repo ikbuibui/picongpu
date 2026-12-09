@@ -81,8 +81,93 @@ namespace picongpu
 
                     struct IntegerBinning
                     {
-                        uint64_t span;
-                        uint64_t maxDiffWithProduct;
+                        uint64_t fractionLow;
+                        uint64_t fractionHigh; // Nonzero only when the fraction uses two words.
+                        uint32_t whole;
+
+                        // Append 64 binary fractional digits of remainder / span, carrying the
+                        // remainder to the next word. The doubling cannot wrap.
+                        static uint64_t fractionWord(uint64_t& remainder, uint64_t span)
+                        {
+                            uint64_t word = 0;
+                            for(unsigned bit = 0; bit < 64; ++bit)
+                            {
+                                auto const gap = span - remainder;
+                                auto const carry = remainder >= gap;
+                                remainder = carry ? remainder - gap : remainder + remainder;
+                                word = (word << 1) | static_cast<uint64_t>(carry);
+                            }
+                            return word;
+                        }
+
+                        static IntegerBinning make(uint64_t span, uint32_t bins)
+                        {
+                            auto const whole = static_cast<uint32_t>(bins / span);
+                            auto remainder = bins % span;
+                            if(remainder == 0)
+                                return {0, 0, whole};
+
+                            // Round the fractional part of bins / span up to p bits. Since
+                            // diff < span and 2^p >= span^2, this adds less than 1 / span to the
+                            // product. The exact product is a multiple of 1 / span, so its floor is unchanged.
+                            uint64_t high = 0;
+                            if(span > (uint64_t{1} << 32))
+                                high = fractionWord(remainder, span); // p = 128; bins < span, so whole = 0.
+                            auto low = fractionWord(remainder, span); // p = 64 for spans up to 2^32.
+                            if(remainder != 0 && ++low == 0)
+                                ++high;
+                            return {low, high, whole};
+                        }
+
+                        HDINLINE static uint64_t multiplyHigh(uint64_t a, uint64_t b)
+                        {
+#if PMACC_DEVICE_COMPILE == 1
+                            return __umul64hi(a, b);
+#elif defined(__SIZEOF_INT128__)
+                            return static_cast<uint64_t>((static_cast<__uint128_t>(a) * b) >> 64);
+#else
+                            auto const aLow = static_cast<uint32_t>(a);
+                            auto const bLow = static_cast<uint32_t>(b);
+                            auto const aHigh = a >> 32;
+                            auto const bHigh = b >> 32;
+                            auto const low = static_cast<uint64_t>(aLow) * bLow;
+                            auto const mid1 = aHigh * bLow + (low >> 32);
+                            auto const mid2 = aLow * bHigh + static_cast<uint32_t>(mid1);
+                            return aHigh * bHigh + (mid1 >> 32) + (mid2 >> 32);
+#endif
+                        }
+
+                        HDINLINE static uint32_t multiplyHigh(uint32_t a, uint64_t b)
+                        {
+#if PMACC_DEVICE_COMPILE == 1
+                            // The one-word multiplier always has a 32-bit diff. Use widening 32-bit
+                            // multiplies rather than a full 64-by-64 high multiply on the device.
+                            auto const low = static_cast<uint64_t>(a) * static_cast<uint32_t>(b);
+                            auto const middle
+                                = static_cast<uint64_t>(a) * static_cast<uint32_t>(b >> 32) + (low >> 32);
+                            return static_cast<uint32_t>(middle >> 32);
+#else
+                            return static_cast<uint32_t>(multiplyHigh(static_cast<uint64_t>(a), b));
+#endif
+                        }
+
+                        // Exact floor(diff * bins / span) for 0 <= diff < span.
+                        HDINLINE uint32_t operator()(uint64_t diff) const
+                        {
+                            if constexpr(sizeof(T_Attribute) > sizeof(uint32_t))
+                            {
+                                if(fractionHigh != 0)
+                                {
+                                    // The high word of the 64 x 128 bit product, including the carry
+                                    // from the middle word. The least significant word is not needed.
+                                    auto const middle = diff * fractionHigh;
+                                    auto const carry = middle + multiplyHigh(diff, fractionLow) < middle;
+                                    return static_cast<uint32_t>(multiplyHigh(diff, fractionHigh) + carry);
+                                }
+                            }
+                            auto const narrowDiff = static_cast<uint32_t>(diff);
+                            return narrowDiff * whole + multiplyHigh(narrowDiff, fractionLow);
+                        }
                     };
 
                     using Binning
@@ -92,9 +177,9 @@ namespace picongpu
                     static Binning makeBinning(Range<T_Attribute> const& range, uint32_t bins)
                     {
                         if constexpr(std::is_integral_v<T_Attribute>)
-                            return {
+                            return IntegerBinning::make(
                                 static_cast<uint64_t>(range.max) - static_cast<uint64_t>(range.min),
-                                std::numeric_limits<uint64_t>::max() / bins};
+                                bins);
                         else
                         {
                             auto const span = static_cast<double>(range.max) - range.min;
@@ -120,39 +205,6 @@ namespace picongpu
                     {
                     }
 
-                    // Exact floor(diff * regularBins / span) for large 64-bit spans, without
-                    // a 128-bit product on the device. Here 0 <= diff < span.
-                    HDINLINE uint32_t wideIntegerBin(uint64_t diff) const
-                    {
-                        uint64_t remainder = 0;
-                        uint32_t quotient = 0;
-                        auto const span = binning.span;
-                        for(int bit = 31; bit >= 0; --bit)
-                        {
-                            quotient <<= 1;
-                            // Double the partial product, reducing the remainder before it can wrap.
-                            if(remainder >= span - remainder)
-                            {
-                                remainder -= span - remainder;
-                                ++quotient;
-                            }
-                            else
-                                remainder += remainder;
-
-                            if((regularBins >> bit) & 1u)
-                            {
-                                if(remainder >= span - diff)
-                                {
-                                    remainder -= span - diff;
-                                    ++quotient;
-                                }
-                                else
-                                    remainder += diff;
-                            }
-                        }
-                        return quotient;
-                    }
-
                     template<typename... Args>
                     ALPAKA_FN_HOST_ACC std::pair<bool, uint32_t> getBinIdx(Args const&... args) const
                     {
@@ -170,12 +222,7 @@ namespace picongpu
                         {
                             // Unsigned subtraction represents the full nonnegative distance, even across zero.
                             auto const diff = static_cast<uint64_t>(val) - static_cast<uint64_t>(picRange.min);
-                            if constexpr(sizeof(T_Attribute) == sizeof(uint64_t))
-                            {
-                                if(diff > binning.maxDiffWithProduct)
-                                    return {true, wideIntegerBin(diff) + offset};
-                            }
-                            return {true, static_cast<uint32_t>((diff * regularBins) / binning.span) + offset};
+                            return {true, binning(diff) + offset};
                         }
                         else
                         {
