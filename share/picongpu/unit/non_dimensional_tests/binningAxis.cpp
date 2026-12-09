@@ -24,6 +24,7 @@
 #include "picongpu/plugins/binning/axis/LogAxis.hpp"
 #include "picongpu/plugins/binning/axis/Symlog.hpp"
 
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -62,6 +63,18 @@ TEST_CASE("axis::Range Construction Validation", "[axis][Range]")
         CHECK_THROWS(axis::Range<unsigned int>{5, 5});
         CHECK_THROWS(axis::Range<unsigned int>{10, 0});
     }
+}
+
+TEST_CASE("axis::AxisSplitting validates the bin count", "[axis][AxisSplitting]")
+{
+    auto const range = axis::Range{0, 10};
+    constexpr auto maxBins = std::numeric_limits<uint32_t>::max();
+    CHECK_THROWS(axis::AxisSplitting(range, 0, false));
+    CHECK_THROWS(axis::AxisSplitting(range, 0, true));
+    CHECK_THROWS(axis::AxisSplitting(range, maxBins, false));
+    CHECK_THROWS(axis::AxisSplitting(range, maxBins - 1u, true));
+    CHECK_NOTHROW(axis::AxisSplitting(range, maxBins - 2u, true));
+    CHECK_NOTHROW(axis::AxisSplitting(range, maxBins - 1u, false));
 }
 
 template<typename TValue>

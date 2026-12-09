@@ -25,6 +25,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -79,6 +80,9 @@ namespace picongpu
                     , nBins{numBins}
                     , enableOverflowBins{enableOverflow}
                 {
+                    // Leave room to count the regular bin edges or the two extra bins.
+                    auto const extra = enableOverflowBins ? 2u : 1u;
+                    PMACC_VERIFY(nBins > 0 && nBins <= std::numeric_limits<uint32_t>::max() - extra);
                 }
 
                 constexpr T_Data getRange() const
