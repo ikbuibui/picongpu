@@ -24,9 +24,11 @@
 
 #include <pmacc/math/math.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -53,14 +55,12 @@ namespace picongpu::plugins::binning::axis
          */
         static double symlogTransform(double val, double threshold)
         {
-            if(std::abs(val) <= threshold)
-            {
+            auto const magnitude = std::abs(val);
+            if(magnitude <= threshold)
                 return val / threshold;
-            }
-            else
-            {
-                return std::copysign(1.0 + std::log(std::abs(val) / threshold), val);
-            }
+            auto const ratio = magnitude / threshold;
+            auto const logRatio = std::isfinite(ratio) ? std::log(ratio) : std::log(magnitude) - std::log(threshold);
+            return std::copysign(1.0 + logRatio, val);
         }
 
         /**
@@ -69,31 +69,31 @@ namespace picongpu::plugins::binning::axis
         static double symlogInverseTransform(double y, double threshold)
         {
             if(std::abs(y) <= 1.0)
-            {
                 return y * threshold;
-            }
-            else
-            {
-                return std::copysign(threshold * std::exp(std::abs(y) - 1.0), y);
-            }
+            auto const exponent = std::abs(y) - 1.0;
+            auto const factor = std::exp(exponent);
+            // exp(exponent) can overflow even though the corresponding edge is finite.
+            auto const magnitude
+                = std::isfinite(factor) ? threshold * factor : std::exp(std::log(threshold) + exponent);
+            return std::copysign(magnitude, y);
         }
 
         void initBinEdges()
         {
             binEdges.reserve(axisSplit.nBins + 1);
 
-            // Transform min and max to symlog space
-            double yMin = symlogTransform(axisSplit.m_range.min, linearThresholdSI);
-            double yMax = symlogTransform(axisSplit.m_range.max, linearThresholdSI);
-            double yRange = yMax - yMin;
+            auto const min = static_cast<double>(axisSplit.m_range.min);
+            auto const max = static_cast<double>(axisSplit.m_range.max);
+            auto const yMin = symlogTransform(min, linearThresholdSI);
+            auto const yMax = symlogTransform(max, linearThresholdSI);
 
-            // Create evenly spaced bins in transformed space
-            for(size_t i = 0; i <= axisSplit.nBins; i++)
+            binEdges.emplace_back(min);
+            for(size_t i = 1; i < axisSplit.nBins; ++i)
             {
-                double y = yMin + (i * yRange) / axisSplit.nBins;
-                double edge = symlogInverseTransform(y, linearThresholdSI);
-                binEdges.emplace_back(edge);
+                auto const y = yMin + (i * (yMax - yMin)) / axisSplit.nBins;
+                binEdges.emplace_back(symlogInverseTransform(y, linearThresholdSI));
             }
+            binEdges.emplace_back(max);
         }
 
     public:
@@ -120,24 +120,51 @@ namespace picongpu::plugins::binning::axis
             /** Range and linear threshold in PIC units */
             Range<T_Attribute> picRange;
             ScalingType linearThresholdPIC;
-            /** Dimensionless transformed range */
-            Range<ScalingType> symlogPicRange;
-            // 1/yRange
-            ScalingType invYRange;
-            /** Enable or disable allocation of extra bins for out of range particles */
             bool overflowEnabled;
-            /** Number of bins excluding overflow */
-            uint32_t nBins;
+            uint32_t regularBins;
+            ScalingType cutoff;
+
+            struct Binning
+            {
+                ScalingType yMin;
+                ScalingType scale;
+                ScalingType logThreshold;
+                bool useLogDifference;
+            };
+
+            Binning binning;
 
             static ScalingType checkedThresholdPIC(double thresholdSI, std::array<double, numUnits> const& units)
             {
-                auto const thresholdPIC = static_cast<ScalingType>(toPICUnits(thresholdSI, units));
-                if(!std::isfinite(thresholdPIC) || thresholdPIC <= ScalingType(0))
-                    throw std::domain_error("Linear threshold must be finite and positive in PIC units");
-                return thresholdPIC;
+                auto const thresholdPIC = toPICUnits(thresholdSI, units);
+                if(!std::isfinite(thresholdSI) || thresholdSI <= 0.0 || !std::isfinite(thresholdPIC)
+                   || thresholdPIC <= 0.0 || thresholdPIC > std::numeric_limits<ScalingType>::max()
+                   || static_cast<ScalingType>(thresholdPIC) == ScalingType{0})
+                    throw std::domain_error("Linear threshold must be finite and positive in SI and PIC units");
+                return static_cast<ScalingType>(thresholdPIC);
             }
 
-            constexpr SymlogAxisKernel(
+            static Binning makeBinning(Range<T_Attribute> const& range, ScalingType threshold, uint32_t bins)
+            {
+                auto const min = static_cast<double>(range.min);
+                auto const max = static_cast<double>(range.max);
+                if(!std::isfinite(min) || !std::isfinite(max))
+                    throw std::domain_error("Symlog axis range must be finite");
+                auto const yMin = symlogTransform(min, threshold);
+                auto const yMax = symlogTransform(max, threshold);
+                auto const scale = static_cast<double>(bins) / (yMax - yMin);
+                if(!std::isfinite(scale) || scale > std::numeric_limits<ScalingType>::max()
+                   || !(static_cast<ScalingType>(yMin) < static_cast<ScalingType>(yMax)))
+                    throw std::domain_error("Symlog axis range or scale is not representable in PIC units");
+                auto const widestRatio = std::max(std::abs(min), std::abs(max)) / threshold;
+                return {
+                    static_cast<ScalingType>(yMin),
+                    static_cast<ScalingType>(scale),
+                    static_cast<ScalingType>(std::log(static_cast<double>(threshold))),
+                    widestRatio > std::numeric_limits<ScalingType>::max()};
+            }
+
+            SymlogAxisKernel(
                 T_AttrFunctor const& attrFunc,
                 AxisSplitting<T_Attribute> const& axisSplit,
                 double linearThreshold,
@@ -145,12 +172,10 @@ namespace picongpu::plugins::binning::axis
                 : getAttributeValue{attrFunc}
                 , picRange{toPICUnits(axisSplit.m_range.min, unitsArr), toPICUnits(axisSplit.m_range.max, unitsArr)}
                 , linearThresholdPIC{checkedThresholdPIC(linearThreshold, unitsArr)}
-                , symlogPicRange{
-                      symlogTransformKernel(static_cast<ScalingType>(picRange.min)),
-                      symlogTransformKernel(static_cast<ScalingType>(picRange.max))}
-                , invYRange{ScalingType(1) / (symlogPicRange.max - symlogPicRange.min)}
                 , overflowEnabled{axisSplit.enableOverflowBins}
-                , nBins{axisSplit.nBins}
+                , regularBins{axisSplit.nBins}
+                , cutoff{detail::regularBinCutoff<ScalingType>(regularBins)}
+                , binning{makeBinning(picRange, linearThresholdPIC, regularBins)}
             {
             }
 
@@ -162,26 +187,23 @@ namespace picongpu::plugins::binning::axis
                 auto const absVal = math::abs(val);
                 if(absVal <= linearThresholdPIC)
                     return val / linearThresholdPIC;
-                return math::copysign(ScalingType(1) + math::log(absVal / linearThresholdPIC), val);
+                auto const logRatio = binning.useLogDifference ? math::log(absVal) - binning.logThreshold
+                                                               : math::log(absVal / linearThresholdPIC);
+                return math::copysign(ScalingType{1} + logRatio, val);
             }
 
             template<typename... Args>
             ALPAKA_FN_HOST_ACC std::pair<bool, uint32_t> getBinIdx(Args const&... args) const
             {
                 auto const val = getAttributeValue(args...);
-                if(val < picRange.min)
-                    return {overflowEnabled, 0u};
-                if(val >= picRange.max)
-                    return {overflowEnabled, overflowEnabled ? nBins + 1u : 0u};
-                if(!(val >= picRange.min)) // NaN
-                    return {false, 0u};
+                if(!(val >= picRange.min && val < picRange.max))
+                    return detail::outOfRangeBin(val, picRange, regularBins, overflowEnabled);
 
                 auto const y = symlogTransformKernel(static_cast<ScalingType>(val));
-                auto const coordinate = static_cast<double>((y - symlogPicRange.min) * invYRange * nBins);
-                // Clamp before converting so rounding cannot produce an overflow-bin index.
-                auto const lastBin = static_cast<double>(nBins - 1u);
-                auto const rangeIdx = coordinate > 0.0 ? static_cast<uint32_t>(math::min(coordinate, lastBin)) : 0u;
-                return {true, rangeIdx + (overflowEnabled ? 1u : 0u)};
+                auto const coordinate = (y - binning.yMin) * binning.scale;
+                return {
+                    true,
+                    detail::regularBin(coordinate, cutoff, regularBins) + static_cast<uint32_t>(overflowEnabled)};
             }
         };
 
@@ -204,7 +226,7 @@ namespace picongpu::plugins::binning::axis
 
         constexpr uint32_t getNBins() const
         {
-            return sAK.nBins + (sAK.overflowEnabled ? 2u : 0u);
+            return sAK.regularBins + (sAK.overflowEnabled ? 2u : 0u);
         }
 
         double getUnitConversion() const
