@@ -82,8 +82,6 @@ namespace picongpu
                 std::string label;
                 /** Units(Dimensionality) of the axis */
                 std::array<double, numUnits> units;
-                // Geometric factor (unitless)
-                double geomFactor;
                 /** axisSplit.nBins + 1 bin edges in SI units */
                 std::vector<double> binEdges;
 
@@ -104,9 +102,17 @@ namespace picongpu
                     Range<T_Attribute> picRange;
                     /** Enable or disable allocation of extra bins for out of range particles*/
                     bool overflowEnabled;
-                    /** Number of bins in range */
+                    /** Number of bins including underflow and overflow */
                     uint32_t nBins;
                     ScalingType scaling;
+
+                    static ScalingType getScaling(Range<T_Attribute> const& range, uint32_t regularBins)
+                    {
+                        if(!(range.min > 0 || range.max < 0) || !std::isfinite(range.min) || !std::isfinite(range.max))
+                            throw std::domain_error("Log axis range must be finite and must not include zero");
+                        return static_cast<ScalingType>(regularBins)
+                               / std::log2(static_cast<ScalingType>(range.max) / range.min);
+                    }
 
                     constexpr LogAxisKernel(
                         T_AttrFunctor const& attrFunc,
@@ -116,13 +122,8 @@ namespace picongpu
                         , picRange{toPICUnits(axisSplit.m_range.min, unitsArr), toPICUnits(axisSplit.m_range.max, unitsArr)}
                         , overflowEnabled{axisSplit.enableOverflowBins}
                         , nBins{overflowEnabled ? axisSplit.nBins + 2 : axisSplit.nBins}
-                        , scaling{
-                              static_cast<ScalingType>(axisSplit.nBins)
-                              / static_cast<ScalingType>(
-                                  std::log2(static_cast<ScalingType>(picRange.max) / picRange.min))}
+                        , scaling{getScaling(picRange, axisSplit.nBins)}
                     {
-                        // toPICUnits might cause underflow
-                        PMACC_VERIFY(picRange.min != 0);
                     }
 
                     template<typename... Args>
@@ -147,10 +148,12 @@ namespace picongpu
                                 /** we know min and max have the same sign, and since val is between them it also has
                                  * the same sign
                                  */
-                                auto const x = math::log2(val / picRange.min);
-
-                                // Cast to bin index works like a floor
-                                binIdx = x * scaling;
+                                auto const x = math::log2(static_cast<ScalingType>(val) / picRange.min);
+                                auto const coordinate = static_cast<double>(x * scaling);
+                                auto const regularBins = overflowEnabled ? nBins - 2u : nBins;
+                                auto const lastBin = static_cast<double>(regularBins - 1u);
+                                // Clamp before casting, in case the logarithm rounded up near picRange.max.
+                                binIdx = coordinate > 0.0 ? static_cast<uint32_t>(math::min(coordinate, lastBin)) : 0u;
 
                                 if(overflowEnabled)
                                 {
@@ -173,6 +176,8 @@ namespace picongpu
                 };
 
                 LogAxisKernel lAK;
+                // Geometric factor (unitless)
+                double geomFactor;
 
                 LogAxis(
                     AxisSplitting<T_Attribute> axSplit,
@@ -224,11 +229,6 @@ namespace picongpu
             template<typename T_Attribute, typename T_FunctorDescription>
             HINLINE auto createLog(AxisSplitting<T_Attribute> const& axSplit, T_FunctorDescription const& functorDesc)
             {
-                if(axSplit.m_range.min < 0 != axSplit.m_range.max < 0)
-                {
-                    throw std::domain_error("Range can't include zero");
-                }
-
                 static_assert(
                     std::is_same_v<typename T_FunctorDescription::QuantityType, T_Attribute>,
                     "Access functor return type and range type should be the same");

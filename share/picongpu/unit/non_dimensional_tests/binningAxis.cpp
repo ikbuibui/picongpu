@@ -202,7 +202,12 @@ TEST_CASE("LogAxis Bin Edges", "[axis][LogAxis][Edges]")
             = {{"Range 5", {{0.5, 16.0}, 5, false}, {0.5, 1.0, 2.0, 4.0, 8.0, 16.0}, false},
                {"Range Negative", {{-9.0, -1.0}, 2, false}, {-9.0, -3.0, -1.0}, false},
                {"Range crosses 0 - Expect Throw", {{-1.0, 1.0}, 4, false}, {}, true},
-               {"Range (min is 0) - Expect Throw", {{0.0, 1.0}, 2, false}, {}, true}};
+               {"Range (min is 0) - Expect Throw", {{0.0, 1.0}, 2, false}, {}, true},
+               {"Range (max is 0) - Expect Throw", {{-1.0, 0.0}, 2, false}, {}, true},
+               {"Range (max is infinite) - Expect Throw",
+                {{1.0, std::numeric_limits<double>::infinity()}, 2, false},
+                {},
+                true}};
 
         runAxisEdgesTestCases("Double", logDoubleTestCases, createLog);
     }
@@ -339,6 +344,42 @@ void runBinIdxTests(TKernel const& kernel, std::vector<BinIdxTestCase<TValue>> c
             }
         }
     }
+}
+
+TEST_CASE("LogAxis keeps values just below max in the last regular bin", "[axis][LogAxis][Kernel]")
+{
+    auto const desc = createFunctorDescription<double>(identityFunctor, "test");
+    for(bool const overflow : {false, true})
+    {
+        CAPTURE(overflow);
+        auto const axis = axis::createLog(axis::AxisSplitting(axis::Range{1.0, 16.0}, 4, overflow), desc);
+        auto const kernel = axis.getAxisKernel();
+        auto const [valid, idx] = kernel.getBinIdx(std::nextafter(16.0, 0.0));
+        CHECK(valid);
+        CHECK(idx < axis.getNBins());
+        CHECK(idx == (overflow ? 4u : 3u));
+
+        auto const [maxValid, maxIdx] = kernel.getBinIdx(16.0);
+        CHECK(maxValid == overflow);
+        if(overflow)
+            CHECK(maxIdx == 5u);
+    }
+}
+
+TEST_CASE("LogAxisKernel uses floating-point ratios for integral ranges", "[axis][LogAxis][Kernel]")
+{
+    auto const desc = createFunctorDescription<int>(identityFunctor, "test");
+    auto const positive = axis::createLog(axis::AxisSplitting(axis::Range{3, 20}, 4, false), desc).getAxisKernel();
+    runBinIdxTests(positive, std::vector<BinIdxTestCase<int>>{{"Positive nonintegral ratio", 5, {true, 1}}});
+
+    auto const negative = axis::createLog(axis::AxisSplitting(axis::Range{-16, -1}, 4, true), desc).getAxisKernel();
+    runBinIdxTests(
+        negative,
+        std::vector<BinIdxTestCase<int>>{
+            {"Negative range, first interior edge", -8, {true, 2}},
+            {"Negative range, second interior edge", -4, {true, 3}},
+            {"Negative range, upper endpoint", -1, {true, 5}},
+        });
 }
 
 TEST_CASE("LogAxisKernel::getBinIdx", "[axis][LogAxis][Kernel]")
