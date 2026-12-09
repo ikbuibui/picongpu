@@ -28,6 +28,7 @@
 #include "picongpu/plugins/binning/axis/Axis.hpp"
 #include "picongpu/plugins/binning/axis/LinearAxis.hpp"
 #include "picongpu/plugins/binning/axis/LogAxis.hpp"
+#include "picongpu/plugins/binning/axis/Symlog.hpp"
 #include "picongpu/plugins/binning/utility.hpp"
 
 #include <pmacc/Environment.hpp>

@@ -22,7 +22,7 @@
 #include "picongpu/plugins/binning/UnitConversion.hpp"
 #include "picongpu/plugins/binning/axis/Axis.hpp"
 
-#include <pmacc/memory/buffers/HostDeviceBuffer.hpp>
+#include <pmacc/math/math.hpp>
 
 #include <array>
 #include <cmath>
@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace picongpu::plugins::binning::axis
@@ -116,11 +117,10 @@ namespace picongpu::plugins::binning::axis
         {
             /** Function to place particle on axis */
             T_AttrFunctor getAttributeValue;
-            /** Linear threshold in PIC units */
+            /** Range and linear threshold in PIC units */
+            Range<T_Attribute> picRange;
             ScalingType linearThresholdPIC;
-            /** 1/linearThresholdPIC */
-            ScalingType invLinearThreshold;
-            /** Range in PIC units in symlog space */
+            /** Dimensionless transformed range */
             Range<ScalingType> symlogPicRange;
             // 1/yRange
             ScalingType invYRange;
@@ -129,16 +129,26 @@ namespace picongpu::plugins::binning::axis
             /** Number of bins excluding overflow */
             uint32_t nBins;
 
+            static ScalingType checkedThresholdPIC(double thresholdSI, std::array<double, numUnits> const& units)
+            {
+                auto const thresholdPIC = static_cast<ScalingType>(toPICUnits(thresholdSI, units));
+                if(!std::isfinite(thresholdPIC) || thresholdPIC <= ScalingType(0))
+                    throw std::domain_error("Linear threshold must be finite and positive in PIC units");
+                return thresholdPIC;
+            }
+
             constexpr SymlogAxisKernel(
                 T_AttrFunctor const& attrFunc,
                 AxisSplitting<T_Attribute> const& axisSplit,
                 double linearThreshold,
                 std::array<double, numUnits> const& unitsArr)
                 : getAttributeValue{attrFunc}
-                , linearThresholdPIC{static_cast<ScalingType>(toPICUnits(linearThreshold, unitsArr))}
-                , invLinearThreshold{ScalingType(1) / linearThresholdPIC}
-                , symlogPicRange{symlogTransformKernel(toPICUnits(axisSplit.m_range.min, unitsArr)), symlogTransformKernel(toPICUnits(axisSplit.m_range.max, unitsArr))}
-                , invYRange{ ScalingType(1) / (symlogPicRange.max - symlogPicRange.min)}
+                , picRange{toPICUnits(axisSplit.m_range.min, unitsArr), toPICUnits(axisSplit.m_range.max, unitsArr)}
+                , linearThresholdPIC{checkedThresholdPIC(linearThreshold, unitsArr)}
+                , symlogPicRange{
+                      symlogTransformKernel(static_cast<ScalingType>(picRange.min)),
+                      symlogTransformKernel(static_cast<ScalingType>(picRange.max))}
+                , invYRange{ScalingType(1) / (symlogPicRange.max - symlogPicRange.min)}
                 , overflowEnabled{axisSplit.enableOverflowBins}
                 , nBins{axisSplit.nBins}
             {
@@ -149,44 +159,29 @@ namespace picongpu::plugins::binning::axis
              */
             ALPAKA_FN_HOST_ACC ScalingType symlogTransformKernel(ScalingType val) const
             {
-                ScalingType absVal = math::abs(val);
-
-                // Compute both branches
-                ScalingType linear = val * invLinearThreshold;
-                ScalingType logarithmic = math::copysign(ScalingType(1) + math::log(absVal * invLinearThreshold), val);
-
-                // Check if in linear region
-                ScalingType isLinear = ScalingType(absVal <= linearThresholdPIC);
-
-                return isLinear ? linear : logarithmic;
+                auto const absVal = math::abs(val);
+                if(absVal <= linearThresholdPIC)
+                    return val / linearThresholdPIC;
+                return math::copysign(ScalingType(1) + math::log(absVal / linearThresholdPIC), val);
             }
 
             template<typename... Args>
             ALPAKA_FN_HOST_ACC std::pair<bool, uint32_t> getBinIdx(Args const&... args) const
             {
-                auto val = getAttributeValue(args...);
-                auto sVal = static_cast<ScalingType>(val);
-                ScalingType y = symlogTransformKernel(sVal);
+                auto const val = getAttributeValue(args...);
+                if(val < picRange.min)
+                    return {overflowEnabled, 0u};
+                if(val >= picRange.max)
+                    return {overflowEnabled, overflowEnabled ? nBins + 1u : 0u};
+                if(!(val >= picRange.min)) // NaN
+                    return {false, 0u};
 
-                uint32_t inRange = (y >= symlogPicRange.min) & (y < symlogPicRange.max);
-                // uint32_t belowMin = (y < symlogPicRange.min);
-                uint32_t aboveMax = (y >= symlogPicRange.max);
-
-                ScalingType normalized = (y - symlogPicRange.min) * invYRange;
-
-                uint32_t rangeIdx = math::min(static_cast<uint32_t>(normalized * nBins), nBins - 1);
-
-                if(overflowEnabled)
-                {
-                    // underflow*0 + inRange*(rangeIdx+1) + aboveMax*(nBins-1)
-                    // I dont compute underflow/belowMin since it is always zero
-                    uint32_t binIdx = inRange * (rangeIdx + 1) + aboveMax * (nBins + 1);
-                    return {true, binIdx};
-                }
-                else
-                {
-                    return {inRange, rangeIdx};
-                }
+                auto const y = symlogTransformKernel(static_cast<ScalingType>(val));
+                auto const coordinate = static_cast<double>((y - symlogPicRange.min) * invYRange * nBins);
+                // Clamp before converting so rounding cannot produce an overflow-bin index.
+                auto const lastBin = static_cast<double>(nBins - 1u);
+                auto const rangeIdx = coordinate > 0.0 ? static_cast<uint32_t>(math::min(coordinate, lastBin)) : 0u;
+                return {true, rangeIdx + (overflowEnabled ? 1u : 0u)};
             }
         };
 
@@ -204,16 +199,12 @@ namespace picongpu::plugins::binning::axis
             , linearThresholdSI{linearThreshold}
             , sAK{attrFunctor, axisSplit, linearThreshold, units}
         {
-            if(linearThreshold <= 0)
-            {
-                throw std::domain_error("Linear threshold must be positive");
-            }
             initBinEdges();
         }
 
         constexpr uint32_t getNBins() const
         {
-            return sAK.nBins;
+            return sAK.nBins + (sAK.overflowEnabled ? 2u : 0u);
         }
 
         double getUnitConversion() const

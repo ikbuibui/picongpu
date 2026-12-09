@@ -24,6 +24,7 @@
 #include "picongpu/plugins/binning/axis/LogAxis.hpp"
 #include "picongpu/plugins/binning/axis/Symlog.hpp"
 
+#include <cmath>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -265,69 +266,49 @@ TEST_CASE("LogAxis Bin Edges with Units", "[axis][LogAxis][Edges][Units]")
 
 TEST_CASE("SymlogAxis Bin Edges", "[axis][SymlogAxis][Edges]")
 {
-    auto createSymlog = [](auto const& split, auto threshold, auto const& funcDesc)
-    { return axis::createSymlog(split, threshold, funcDesc); };
+    auto const createSymlog
+        = [](auto const& split, auto const& funcDesc) { return axis::createSymlog(split, 10.0, funcDesc); };
+    auto const e = std::exp(1.0);
+    auto const e2 = std::exp(2.0);
+    std::vector<AxisEdgeTestCase<double>> const doubleTests = {
+        {"Symmetric range, with overflow",
+         {{-10.0 * e2, 10.0 * e2}, 6, true},
+         {-10.0 * e2, -10.0 * e, -10.0, 0.0, 10.0, 10.0 * e, 10.0 * e2}},
+        {"Asymmetric range", {{-10.0, 10.0 * e}, 3, false}, {-10.0, 0.0, 10.0, 10.0 * e}},
+        {"Range within threshold", {{-5.0, 5.0}, 4, false}, {-5.0, -2.5, 0.0, 2.5, 5.0}},
+    };
+    runAxisEdgesTestCases("Double", doubleTests, createSymlog);
 
-    SECTION("Double Type")
-    {
-        std::vector<AxisEdgeTestCase<double>> const symlogDoubleTestCases
-            = {{"Symmetric range with threshold",
-                {{-100.0, 100.0}, 5, false},
-                {-100.0, -18.47, -10.0, 10.0, 18.47, 100.0},
-                false},
-               // {"Asymmetric range positive heavy",
-               //  {{-10.0, 1000.0}, 6, false},
-               //  {/* calculated edges based on transform */},
-               //  false},
-               {
-                   "Small range within threshold",
-                   {{-5.0, 5.0}, 4, false},
-                   {-5.0, -2.5, 0.0, 2.5, 5.0}, // Should be linear
-                   //  false},
-                   // {"Zero crossing range", {{-50.0, 200.0}, 8, true}, {/* calculated edges */}, false
-               }};
+    std::vector<AxisEdgeTestCase<int>> const intTests = {
+        {"Range within threshold", {{-5, 5}, 4, false}, {-5.0, -2.5, 0.0, 2.5, 5.0}},
+    };
+    runAxisEdgesTestCases("Integer", intTests, createSymlog);
+}
 
-        auto functorDesc = createFunctorDescription<double>(identityFunctor, "test");
-        // Test cases with hardcoded 10 as linear region
-        for(auto const& testCase : symlogDoubleTestCases)
-        {
-            if(!testCase.expectThrow)
-            {
-                SECTION("Double: " + testCase.description)
-                {
-                    auto axis = createSymlog(testCase.split, 10.0, functorDesc);
-                    auto binEdges = axis.getBinEdgesSI();
-                    CHECK(binEdges.size() == testCase.split.nBins + 1);
-                    CHECK(binEdges.front() == Catch::Approx(testCase.split.m_range.min));
-                    CHECK(binEdges.back() == Catch::Approx(testCase.split.m_range.max));
+TEST_CASE("SymlogAxis validates the linear threshold", "[axis][SymlogAxis]")
+{
+    auto const split = axis::AxisSplitting(axis::Range{-1.0, 1.0}, 2);
+    auto const desc = createFunctorDescription<double>(identityFunctor, "test");
+    CHECK_THROWS_AS(axis::createSymlog(split, 0.0, desc), std::domain_error);
+    CHECK_THROWS_AS(axis::createSymlog(split, -1.0, desc), std::domain_error);
+    CHECK_THROWS_AS(axis::createSymlog(split, std::numeric_limits<double>::infinity(), desc), std::domain_error);
+    CHECK_THROWS_AS(axis::createSymlog(split, std::numeric_limits<double>::quiet_NaN(), desc), std::domain_error);
+}
 
-                    // Check monotonic increasing
-                    for(size_t i = 1; i < binEdges.size(); ++i)
-                    {
-                        CHECK(binEdges[i] > binEdges[i - 1]);
-                    }
-                }
-            }
-        }
-    }
+TEST_CASE("SymlogAxis uses SI settings with PIC values", "[axis][SymlogAxis][Units]")
+{
+    constexpr std::array<double, numUnits> lengthUnits{1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    auto const desc = createFunctorDescription<double>(identityFunctor, "position", lengthUnits);
+    auto const split = axis::AxisSplitting(axis::Range{-1.0, std::exp(1.0)}, 3, false);
+    runSingleAxisEdgeTest(
+        AxisEdgeTestCase<double>{"Length", split, {-1.0, 0.0, 1.0, std::exp(1.0)}},
+        [](auto const& splitting, auto const& functor) { return axis::createSymlog(splitting, 1.0, functor); },
+        desc);
 
-    SECTION("Integer Type")
-    {
-        std::vector<AxisEdgeTestCase<int>> const symlogIntTestCases
-            = {{"Symmetric range large", {{-1000, 1000}, 10, false}, {/* calculated edges */}, false},
-               {"Positive only range", {{1, 1000}, 8, false}, {/* calculated edges */}, false}};
-
-        auto functorDesc = createFunctorDescription<int>(identityFunctor, "test");
-        for(auto const& testCase : symlogIntTestCases)
-        {
-            SECTION("Integer: " + testCase.description)
-            {
-                auto axis = createSymlog(testCase.split, 10, functorDesc);
-                auto binEdges = axis.getBinEdgesSI();
-                CHECK(binEdges.size() == testCase.split.nBins + 1);
-            }
-        }
-    }
+    auto const kernel = axis::createSymlog(split, 1.0, desc).getAxisKernel();
+    auto const [shouldBin, index] = kernel.getBinIdx(toPICUnits(2.0, lengthUnits));
+    CHECK(shouldBin);
+    CHECK(index == 2u);
 }
 
 // --- Test Cases for Axis::getBinIdx ---
@@ -588,6 +569,39 @@ TEST_CASE("LogAxisKernel::getBinIdx", "[axis][LogAxis][Kernel]")
             };
             runBinIdxTests(kernel, tests);
         }
+    }
+}
+
+TEST_CASE("SymlogAxis keeps accepted indices in the allocated bins", "[axis][SymlogAxis][Kernel]")
+{
+    auto const desc = createFunctorDescription<double>(identityFunctor, "test");
+    auto const infinity = std::numeric_limits<double>::infinity();
+    auto const nan = std::numeric_limits<double>::quiet_NaN();
+    for(bool const overflow : {false, true})
+    {
+        CAPTURE(overflow);
+        auto const axis = axis::createSymlog(axis::AxisSplitting(axis::Range{-10.0, 10.0}, 4, overflow), 1.0, desc);
+        auto const kernel = axis.getAxisKernel();
+        auto const expectBin = [&](double value, bool expectedValid, uint32_t expectedIdx)
+        {
+            CAPTURE(value);
+            auto const [valid, idx] = kernel.getBinIdx(value);
+            CHECK(valid == expectedValid);
+            if(valid)
+            {
+                CHECK(idx < axis.getNBins());
+                CHECK(idx == expectedIdx);
+            }
+        };
+
+        expectBin(-infinity, overflow, 0u);
+        expectBin(-1e100, overflow, 0u);
+        expectBin(-10.0, true, overflow ? 1u : 0u);
+        expectBin(std::nextafter(10.0, 0.0), true, overflow ? 4u : 3u);
+        expectBin(10.0, overflow, 5u);
+        expectBin(1e100, overflow, 5u);
+        expectBin(infinity, overflow, 5u);
+        expectBin(nan, false, 0u);
     }
 }
 
