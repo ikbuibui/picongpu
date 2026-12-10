@@ -128,6 +128,7 @@ namespace picongpu::plugins::binning::axis
             {
                 ScalingType yMin;
                 ScalingType scale;
+                ScalingType prescale;
                 ScalingType inverseThreshold;
                 ScalingType logThreshold;
                 bool useLogDifference;
@@ -157,16 +158,15 @@ namespace picongpu::plugins::binning::axis
                 if(!std::isfinite(scale) || scale > std::numeric_limits<ScalingType>::max()
                    || !(static_cast<ScalingType>(yMin) < static_cast<ScalingType>(yMax)))
                     throw std::domain_error("Symlog axis range or scale is not representable in PIC units");
+                auto const [prescale, inverseThreshold] = detail::scaledReciprocal(threshold);
                 auto const maxMagnitude = static_cast<ScalingType>(std::max(std::abs(min), std::abs(max)));
                 auto const useLogDifference
-                    = static_cast<double>(maxMagnitude) / threshold > std::numeric_limits<ScalingType>::max();
-                auto inverseThreshold = detail::normalReciprocalOrZero(threshold);
-                // The linear core can still use the reciprocal when the tails use a log difference.
-                if(!useLogDifference && !std::isfinite(maxMagnitude * inverseThreshold))
-                    inverseThreshold = ScalingType{0};
+                    = static_cast<double>(maxMagnitude) / threshold > std::numeric_limits<ScalingType>::max()
+                      || !std::isfinite((maxMagnitude * prescale) * inverseThreshold);
                 return {
                     static_cast<ScalingType>(yMin),
                     static_cast<ScalingType>(scale),
+                    prescale,
                     inverseThreshold,
                     useLogDifference ? static_cast<ScalingType>(std::log(static_cast<double>(threshold)))
                                      : ScalingType{0},
@@ -190,15 +190,19 @@ namespace picongpu::plugins::binning::axis
 
             ALPAKA_FN_HOST_ACC ScalingType symlogTransformKernel(ScalingType val) const
             {
-                auto const inCore = math::abs(val) <= linearThresholdPIC;
-                if(!inCore && binning.useLogDifference)
-                    return math::copysign(ScalingType{1} + (math::log(math::abs(val)) - binning.logThreshold), val);
+                auto magnitude = math::abs(val);
+                auto const inCore = magnitude <= linearThresholdPIC;
+                if(inCore || !binning.useLogDifference)
+                {
+                    if(binning.prescale != ScalingType{1})
+                        magnitude *= binning.prescale;
+                    magnitude *= binning.inverseThreshold;
+                }
 
-                auto const normalized = binning.inverseThreshold != ScalingType{0} ? val * binning.inverseThreshold
-                                                                                   : val / linearThresholdPIC;
-                if(inCore)
-                    return normalized;
-                return math::copysign(ScalingType{1} + math::log(math::abs(normalized)), val);
+                // logThreshold is zero when the argument is already normalized.
+                if(!inCore)
+                    magnitude = ScalingType{1} + (math::log(magnitude) - binning.logThreshold);
+                return math::copysign(magnitude, val);
             }
 
             template<typename... Args>

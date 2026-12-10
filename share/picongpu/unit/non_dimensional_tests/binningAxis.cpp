@@ -497,7 +497,14 @@ TEST_CASE("Log axes preserve narrow spans and avoid overflowing wide ratios", "[
     auto const u1 = std::nextafter(1.5f, 2.0f);
     auto const u2 = std::nextafter(u1, 2.0f);
     auto const narrow = axis::createLog(axis::AxisSplitting(axis::Range{1.5f, u2}, 3, false), desc);
+    auto const narrowNegative = axis::createLog(axis::AxisSplitting(axis::Range{-u2, -1.5f}, 3, false), desc);
     CHECK(narrow.getAxisKernel().getBinIdx(u1) == std::pair{true, 1u});
+    CHECK(narrowNegative.getAxisKernel().getBinIdx(-u1) == std::pair{true, 1u});
+
+    constexpr auto step = std::numeric_limits<float>::denorm_min();
+    auto const narrowSubnormal
+        = axis::createLog(axis::AxisSplitting(axis::Range{64.0f * step, 66.0f * step}, 3, false), desc);
+    CHECK(narrowSubnormal.getAxisKernel().getBinIdx(65.0f * step) == std::pair{true, 1u});
 
     auto const wide = axis::createLog(axis::AxisSplitting(axis::Range{1e-25f, 1e25f}, 5, false), desc);
     auto const negative = axis::createLog(axis::AxisSplitting(axis::Range{-1e25f, -1e-25f}, 5, false), desc);
@@ -528,8 +535,12 @@ TEST_CASE("Symlog edges and indices stay finite for extreme ratios", "[axis][Sym
         CHECK(edges[i] > edges[i - 1]);
     }
     auto const kernel = symlog.getAxisKernel();
-    CHECK(kernel.getBinIdx(1e100) == std::pair{true, 8u});
-    CHECK(kernel.getBinIdx(-1e100) == std::pair{true, 1u});
+    auto const [positiveValid, positiveBin] = kernel.getBinIdx(1e100);
+    auto const [negativeValid, negativeBin] = kernel.getBinIdx(-1e100);
+    CHECK(positiveValid);
+    CHECK(positiveBin == 8u);
+    CHECK(negativeValid);
+    CHECK(negativeBin == 1u);
 }
 
 TEST_CASE("LogAxis handles a non-exact reciprocal and an overflowing reciprocal", "[axis][LogAxis][Kernel]")
@@ -548,11 +559,12 @@ TEST_CASE("LogAxis handles a non-exact reciprocal and an overflowing reciprocal"
     CHECK(fallback.getBinIdx(40.0f * small) == std::pair{true, 2u});
 }
 
-TEST_CASE("SymlogAxis handles reciprocal multiplication and division in both regions", "[axis][SymlogAxis][Kernel]")
+TEST_CASE("SymlogAxis normalizes both regions with a scaled reciprocal", "[axis][SymlogAxis][Kernel]")
 {
     auto const desc = createFunctorDescription<float>(identityFunctor, "test");
-    // 1 / 3 is inexact in float; the smaller threshold has no finite float reciprocal.
-    for(auto const threshold : {3.0f, std::numeric_limits<float>::min() / 16.0f})
+    // 1 / 3 is inexact in float; the smaller thresholds have no finite float reciprocal.
+    for(auto const threshold :
+        {3.0f, std::numeric_limits<float>::min() / 16.0f, std::numeric_limits<float>::denorm_min() * 2.0f})
     {
         CAPTURE(threshold);
         auto const split = axis::AxisSplitting(axis::Range{-100.0f * threshold, 100.0f * threshold}, 8, false);
@@ -562,6 +574,13 @@ TEST_CASE("SymlogAxis handles reciprocal multiplication and division in both reg
         CHECK(kernel.getBinIdx(0.5f * threshold) == std::pair{true, 4u});
         CHECK(kernel.getBinIdx(10.0f * threshold) == std::pair{true, 6u});
     }
+
+    // At the other extreme the unscaled reciprocal is subnormal.
+    constexpr auto big = std::numeric_limits<float>::max();
+    auto const kernel
+        = axis::createSymlog(axis::AxisSplitting(axis::Range{-big, big}, 8, false), big, desc).getAxisKernel();
+    CHECK(kernel.getBinIdx(-0.4f * big) == std::pair{true, 2u});
+    CHECK(kernel.getBinIdx(0.4f * big) == std::pair{true, 5u});
 }
 
 TEST_CASE("LogAxis keeps values just below max in the last regular bin", "[axis][LogAxis][Kernel]")

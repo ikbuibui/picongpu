@@ -81,6 +81,9 @@ namespace picongpu
 
                     struct IntegerBinning
                     {
+                        using DiffType
+                            = std::conditional_t<(sizeof(T_Attribute) <= sizeof(uint32_t)), uint32_t, uint64_t>;
+
                         uint64_t fractionLow;
                         uint64_t fractionHigh; // Nonzero only when the fraction uses two words.
                         uint32_t whole;
@@ -121,7 +124,7 @@ namespace picongpu
 
                         HDINLINE static uint64_t multiplyHigh(uint64_t a, uint64_t b)
                         {
-#if PMACC_DEVICE_COMPILE == 1
+#if PMACC_DEVICE_COMPILE == 1 && (ALPAKA_LANG_CUDA || ALPAKA_COMP_HIP)
                             return __umul64hi(a, b);
 #elif defined(__SIZEOF_INT128__)
                             return static_cast<uint64_t>((static_cast<__uint128_t>(a) * b) >> 64);
@@ -152,9 +155,9 @@ namespace picongpu
                         }
 
                         // Exact floor(diff * bins / span) for 0 <= diff < span.
-                        HDINLINE uint32_t operator()(uint64_t diff) const
+                        HDINLINE uint32_t operator()(DiffType diff) const
                         {
-                            if constexpr(sizeof(T_Attribute) > sizeof(uint32_t))
+                            if constexpr(std::is_same_v<DiffType, uint64_t>)
                             {
                                 if(fractionHigh != 0)
                                 {
@@ -221,7 +224,8 @@ namespace picongpu
                         if constexpr(std::is_integral_v<T_Attribute>)
                         {
                             // Unsigned subtraction represents the full nonnegative distance, even across zero.
-                            auto const diff = static_cast<uint64_t>(val) - static_cast<uint64_t>(picRange.min);
+                            using DiffType = typename IntegerBinning::DiffType;
+                            auto const diff = static_cast<DiffType>(val) - static_cast<DiffType>(picRange.min);
                             return {true, binning(diff) + offset};
                         }
                         else
