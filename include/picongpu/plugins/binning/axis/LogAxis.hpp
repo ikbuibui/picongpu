@@ -138,16 +138,16 @@ namespace picongpu
                     enum class LogMode : uint8_t
                     {
                         Multiply,
-                        Divide,
-                        Relative,
-                        Difference
+                        Difference,
+                        Relative
                     };
 
                     struct Binning
                     {
                         ScalingType scale;
-                        // Reciprocal of min in Multiply mode, or log2(abs(min)) in Difference mode.
+                        // Reciprocal in Multiply/Relative mode, or log2(abs(min)) in Difference mode.
                         ScalingType reference;
+                        ScalingType prescale; // Used for the relative displacement only.
                         LogMode mode;
                     };
 
@@ -159,28 +159,34 @@ namespace picongpu
                         auto const max = static_cast<double>(range.max);
                         if(!(min > 0 || max < 0) || !std::isfinite(min) || !std::isfinite(max))
                             throw std::domain_error("Log axis range must be finite and must not include zero");
-                        auto const span = logSpan(min, max);
+                        auto const ratio = max / min;
+                        auto const useRelative = narrowRange(ratio);
+                        // Match the base used by the kernel: natural for log1p, base two otherwise.
+                        auto const span = useRelative ? std::log1p((max - min) / min) : logSpan(min, max);
                         auto const scale = static_cast<double>(bins) / span;
                         if(!std::isfinite(scale) || std::abs(scale) > std::numeric_limits<ScalingType>::max()
                            || !(static_cast<ScalingType>(min) < static_cast<ScalingType>(max)))
                             throw std::domain_error("Log axis range or scale is not representable in PIC units");
 
                         auto const workingScale = static_cast<ScalingType>(scale);
-                        auto const ratio = max / min;
-                        if(narrowRange(ratio))
-                            return {workingScale, ScalingType{0}, LogMode::Relative};
-                        if(ratio < std::numeric_limits<ScalingType>::min()
-                           || ratio > std::numeric_limits<ScalingType>::max())
-                            return {
-                                workingScale,
-                                static_cast<ScalingType>(std::log2(std::abs(min))),
-                                LogMode::Difference};
+                        if(useRelative)
+                        {
+                            auto const [prescale, inverse] = detail::scaledReciprocal(static_cast<ScalingType>(min));
+                            return {workingScale, inverse, prescale, LogMode::Relative};
+                        }
 
                         auto const inverse = detail::normalReciprocalOrZero(static_cast<ScalingType>(min));
-                        // Check the product using the rounded reciprocal that the kernel will use.
-                        if(inverse != ScalingType{0} && std::isnormal(static_cast<ScalingType>(max) * inverse))
-                            return {workingScale, inverse, LogMode::Multiply};
-                        return {workingScale, ScalingType{0}, LogMode::Divide};
+                        // The ratio at min is close to one. Check the other endpoint using the rounded
+                        // reciprocal so the whole interval can use the same path.
+                        if(ratio >= std::numeric_limits<ScalingType>::min()
+                           && ratio <= std::numeric_limits<ScalingType>::max() && inverse != ScalingType{0}
+                           && std::isnormal(static_cast<ScalingType>(max) * inverse))
+                            return {workingScale, inverse, ScalingType{1}, LogMode::Multiply};
+                        return {
+                            workingScale,
+                            static_cast<ScalingType>(std::log2(std::abs(min))),
+                            ScalingType{1},
+                            LogMode::Difference};
                     }
 
                     LogAxisKernel(
@@ -196,20 +202,29 @@ namespace picongpu
                     {
                     }
 
-                    ALPAKA_FN_HOST_ACC ScalingType logRatio(ScalingType value) const
+                    ALPAKA_FN_HOST_ACC ScalingType transformedDisplacement(ScalingType value) const
                     {
-                        auto const min = static_cast<ScalingType>(picRange.min);
-                        if(binning.mode == LogMode::Multiply || binning.mode == LogMode::Divide)
+                        if(binning.mode == LogMode::Relative)
                         {
-                            auto const ratio
-                                = binning.mode == LogMode::Multiply ? value * binning.reference : value / min;
-                            return math::log2(ratio);
+                            // Form the relative displacement directly for narrow axes: rounding
+                            // value / min to 1 can otherwise swallow even several bins.
+                            auto const min = static_cast<ScalingType>(picRange.min);
+                            auto const relative = ((value - min) * binning.prescale) * binning.reference;
+                            // Alpaka has no log1p wrapper. Use the typed device math entry points.
+#if PMACC_DEVICE_COMPILE == 1
+                            if constexpr(std::is_same_v<ScalingType, float>)
+                                return ::log1pf(relative);
+                            else
+                                return ::log1p(relative);
+#else
+                            return std::log1p(relative);
+#endif
                         }
-                        if(binning.mode == LogMode::Difference)
-                            return math::log2(math::abs(value)) - binning.reference;
-                        // Form the relative displacement directly when the axis is narrow: rounding
-                        // value / min to 1 can otherwise swallow even several bins.
-                        return std::log1p((value - min) / min) * static_cast<ScalingType>(log2e);
+
+                        auto const useDifference = binning.mode == LogMode::Difference;
+                        auto const argument = useDifference ? math::abs(value) : value * binning.reference;
+                        auto const logarithm = math::log2(argument);
+                        return useDifference ? logarithm - binning.reference : logarithm;
                     }
 
                     template<typename... Args>
@@ -225,7 +240,7 @@ namespace picongpu
                         if(!(val >= picRange.min && val < picRange.max))
                             return detail::outOfRangeBin(val, picRange, regularBins, overflowEnabled);
 
-                        auto const coordinate = logRatio(static_cast<ScalingType>(val)) * binning.scale;
+                        auto const coordinate = transformedDisplacement(static_cast<ScalingType>(val)) * binning.scale;
                         return {
                             true,
                             detail::regularBin(coordinate, cutoff, regularBins)

@@ -105,6 +105,20 @@ namespace picongpu
                     return static_cast<T>(inverse);
                 }
 
+                // For a finite, nonzero value, find a power-of-two prescale and a normal reciprocal
+                // of the prescaled value. Use the factors in order so the reciprocal itself never overflows.
+                template<typename T>
+                std::pair<T, T> scaledReciprocal(T value)
+                {
+                    auto const inverse = normalReciprocalOrZero(value);
+                    if(inverse != T{0})
+                        return {T{1}, inverse};
+
+                    auto const prescale
+                        = std::abs(value) < T{1} ? std::ldexp(T{1}, std::numeric_limits<T>::digits) : T{0.25};
+                    return {prescale, normalReciprocalOrZero(value * prescale)};
+                }
+
                 // The next larger floating-point value may already be outside uint32_t's range.
                 // Compute the cutoff on the host without rounding nBins in the comparison.
                 template<typename T>
