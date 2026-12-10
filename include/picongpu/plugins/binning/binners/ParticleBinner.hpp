@@ -132,20 +132,19 @@ namespace picongpu
                             transformFieldInfo(std::forward<decltype(extras)>(extras))...);
                     },
                     this->binningData.extraData);
-                auto const functorBlock
-                    = ParticleBinningKernel<pmacc::math::operation::traits::AlpakaAtomicOp_t<ReductionOp>>{};
-
-                PMACC_LOCKSTEP_KERNEL(functorBlock)
-                    .config(mapper.getGridDim(), particlesBox)(
-                        binningBox,
-                        particlesBox,
-                        domainInfo,
-                        axisKernels,
-                        this->binningData.depositionData.functor,
-                        this->binningData.axisExtentsND,
-                        extraData,
-                        fs.filter,
-                        mapper);
+                detail::launchBinning<ParticleBinningKernel, ReductionOp>(
+                    mapper.getGridDim(),
+                    this->binningData.axisExtentsND.productOfComponents(),
+                    particlesBox,
+                    binningBox,
+                    particlesBox,
+                    domainInfo,
+                    axisKernels,
+                    this->binningData.depositionData.functor,
+                    this->binningData.axisExtentsND,
+                    extraData,
+                    fs.filter,
+                    mapper);
             }
 
             template<typename T_FilteredSpecies>

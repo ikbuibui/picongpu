@@ -57,7 +57,8 @@ namespace picongpu
              * Creates a particle binner from user input and adds it to the vector of all binners.
              *
              * The Particle binner will bin particle quantities to create histograms on a grid defined by axes.
-             * The results will be written to openPMD files.
+             * The results will be written to openPMD files. Use `DomainInfo` for logical positions: a GPU block
+             * can process multiple supercells and its launch index is not a supercell coordinate.
              *
              * @tparam T_BinaryOp The binary operation to be used for reduction. Optional. Defaults to addition.
              * @param binnerOutputName filename and dataset name for openPMD output. Must be unique to avoid overwrites
@@ -96,7 +97,8 @@ namespace picongpu
              * Creates a field binner from user input and adds it to the vector of all binners
              *
              * The Field binner will bin field quantities to create histograms on a grid defined by axes.
-             * The results will be written to openPMD files.
+             * The results will be written to openPMD files. Use `DomainInfo` for logical positions: a GPU block
+             * can process multiple supercells and its launch index is not a supercell coordinate.
              *
              * @tparam T_BinaryOp The binary operation to be used for reduction. Optional. Defaults to addition.
              * @param binnerOutputName filename and dataset name for openPMD output. Must be unique to avoid overwrites

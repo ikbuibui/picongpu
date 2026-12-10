@@ -78,9 +78,6 @@ namespace picongpu
                     this->binningData.axisTuple,
                     [&](auto const& axis) -> decltype(auto) { return axis.getAxisKernel(); });
 
-                auto const functorBlock
-                    = FieldBinningKernel<pmacc::math::operation::traits::AlpakaAtomicOp_t<ReductionOp>>{};
-
                 auto const userFunctorData = std::apply(
                     [&](auto&&... fields)
                     {
@@ -95,15 +92,17 @@ namespace picongpu
                     },
                     this->binningData.fieldsTuple);
 
-                PMACC_LOCKSTEP_KERNEL(functorBlock)
-                    .config(mapper.getGridDim(), SuperCellSize{})(
-                        binningBox,
-                        domainInfo,
-                        axisKernels,
-                        userFunctorData,
-                        this->binningData.depositionData.functor,
-                        this->binningData.axisExtentsND,
-                        mapper);
+                detail::launchBinning<FieldBinningKernel, ReductionOp>(
+                    mapper.getGridDim(),
+                    this->binningData.axisExtentsND.productOfComponents(),
+                    SuperCellSize{},
+                    binningBox,
+                    domainInfo,
+                    axisKernels,
+                    userFunctorData,
+                    this->binningData.depositionData.functor,
+                    this->binningData.axisExtentsND,
+                    mapper);
             }
         };
 

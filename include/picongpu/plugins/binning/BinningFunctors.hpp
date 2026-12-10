@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "picongpu/plugins/binning/BlockHistogram.hpp"
 #include "picongpu/plugins/binning/DomainInfo.hpp"
 #include "picongpu/plugins/binning/utility.hpp"
 
@@ -34,7 +35,7 @@ namespace picongpu
 {
     namespace plugins::binning
     {
-        template<typename T_AtomicOp>
+        template<typename T_AtomicOp, typename T_Hierarchy = alpaka::hierarchy::Blocks>
         struct FunctorParticle
         {
             using result_type = void;
@@ -83,18 +84,14 @@ namespace picongpu
                         [&](auto const&... extraUserData)
                         { return quantityFunctor(worker, domainInfo, particle, extraUserData...); },
                         userFunctorData);
-                    alpaka::atomicOp<T_AtomicOp>(
-                        worker.getAcc(),
-                        &(histBox[idxOneD]),
-                        depositVal,
-                        ::alpaka::hierarchy::Blocks{});
+                    alpaka::atomicOp<T_AtomicOp>(worker.getAcc(), &(histBox[idxOneD]), depositVal, T_Hierarchy{});
                 }
             }
         };
 
         /** Creates a histogram based on axis and quantity description
          */
-        template<typename T_AtomicOp>
+        template<typename T_ReductionOp, bool T_shared>
         struct ParticleBinningKernel
         {
             using result_type = void;
@@ -112,41 +109,43 @@ namespace picongpu
                 DataSpace<T_nAxes> const& extents,
                 auto const& userFunctorData,
                 auto const& filter,
-                T_Mapping const& mapper) const
+                T_Mapping const& mapper,
+                int numBins,
+                DataSpace<simDim> const& mappedGrid) const
             {
-                DataSpace<simDim> const superCellIdx(mapper.getSuperCellIndex(worker.blockDomIdxND()));
-                auto const guardingSuperCells = mapper.getGuardingSuperCells();
-                // supercell index relative to the border origin
-                auto const physicalSuperCellIdx = superCellIdx - guardingSuperCells;
-                /**
-                 * Init the Domain info, here because of the possibility of a moving window
-                 */
-                domainInfo.fillDeviceData(physicalSuperCellIdx);
-
-                auto const functorParticle = FunctorParticle<T_AtomicOp>{};
-
-                auto forEachParticle
-                    = pmacc::particles::algorithm::acc::makeForEach(worker, particlesBox, superCellIdx);
-
-                // stop kernel if we have no particles
-                if(!forEachParticle.hasParticles())
-                    return;
-
-                forEachParticle(
-                    [&](auto const& lockstepWorker, auto& particle)
+                using AtomicOp = pmacc::math::operation::traits::AlpakaAtomicOp_t<T_ReductionOp>;
+                detail::binSuperCells<T_ReductionOp, T_shared>(
+                    worker,
+                    binningBox,
+                    numBins,
+                    mappedGrid,
+                    [&](auto const& mappedIdx, auto bins, auto hierarchy)
                     {
-                        if(filter(worker, domainInfo, particle))
-                        {
-                            functorParticle(
-                                lockstepWorker,
-                                binningBox,
-                                quantityFunctor,
-                                axisTuple,
-                                domainInfo,
-                                userFunctorData,
-                                extents,
-                                particle);
-                        }
+                        auto const superCellIdx = mapper.getSuperCellIndex(mappedIdx);
+                        auto forEachParticle
+                            = pmacc::particles::algorithm::acc::makeForEach(worker, particlesBox, superCellIdx);
+                        // Skip this supercell, not the rest of the block's grid-stride loop or its flush.
+                        if(!forEachParticle.hasParticles())
+                            return;
+
+                        domainInfo.fillDeviceData(superCellIdx - mapper.getGuardingSuperCells());
+                        auto const functorParticle = FunctorParticle<AtomicOp, decltype(hierarchy)>{};
+                        forEachParticle(
+                            [&](auto const& lockstepWorker, auto& particle)
+                            {
+                                if(filter(worker, domainInfo, particle))
+                                {
+                                    functorParticle(
+                                        lockstepWorker,
+                                        bins,
+                                        quantityFunctor,
+                                        axisTuple,
+                                        domainInfo,
+                                        userFunctorData,
+                                        extents,
+                                        particle);
+                                }
+                            });
                     });
             }
         };
@@ -247,7 +246,7 @@ namespace picongpu
             }
         };
 
-        template<typename T_AtomicOp>
+        template<typename T_AtomicOp, typename T_Hierarchy>
         struct FunctorCell
         {
             using result_type = void;
@@ -294,16 +293,12 @@ namespace picongpu
                         [&](auto const&... userFunctorData)
                         { return quantityFunctor(worker, domainInfo, userFunctorData...); },
                         userFunctorData);
-                    alpaka::atomicOp<T_AtomicOp>(
-                        worker.getAcc(),
-                        &(histBox[idxOneD]),
-                        depositVal,
-                        ::alpaka::hierarchy::Blocks{});
+                    alpaka::atomicOp<T_AtomicOp>(worker.getAcc(), &(histBox[idxOneD]), depositVal, T_Hierarchy{});
                 }
             }
         };
 
-        template<typename T_AtomicOp>
+        template<typename T_ReductionOp, bool T_shared>
         struct FieldBinningKernel
         {
             using result_type = void;
@@ -319,41 +314,38 @@ namespace picongpu
                 auto const& userFunctorData,
                 T_DepositionFunctor const& quantityFunctor,
                 DataSpace<T_nAxes> const& extents,
-                T_Mapping const& mapper) const
+                T_Mapping const& mapper,
+                int numBins,
+                DataSpace<simDim> const& mappedGrid) const
             {
+                using AtomicOp = pmacc::math::operation::traits::AlpakaAtomicOp_t<T_ReductionOp>;
                 using SuperCellSize = typename T_Mapping::SuperCellSize;
                 constexpr uint32_t cellsPerSupercell = pmacc::math::CT::volume<SuperCellSize>::type::value;
-
-                DataSpace<simDim> const superCellIdx(mapper.getSuperCellIndex(worker.blockDomIdxND()));
-                auto const guardingSuperCells = mapper.getGuardingSuperCells();
-                // supercell index relative to the border origin
-                auto const physicalSuperCellIdx = superCellIdx - guardingSuperCells;
-
-                using SuperCellSize = typename T_Mapping::SuperCellSize;
-
-                auto const functorCell = FunctorCell<T_AtomicOp>{};
-
-                // each cell in a supercell is handled as a virtual worker
                 auto forEachCell = lockstep::makeForEach<cellsPerSupercell>(worker);
-
-                forEachCell(
-                    [&](int32_t const linearCellIdx)
+                detail::binSuperCells<T_ReductionOp, T_shared>(
+                    worker,
+                    binningBox,
+                    numBins,
+                    mappedGrid,
+                    [&](auto const& mappedIdx, auto bins, auto hierarchy)
                     {
-                        auto const localCellIndex
-                            = pmacc::math::mapToND(picongpu::SuperCellSize::toRT(), static_cast<int>(linearCellIdx));
-                        /**
-                         * Init the Domain info, here because of the possibility of a moving window
-                         */
-                        domainInfo.fillDeviceData(physicalSuperCellIdx, localCellIndex);
-
-                        functorCell(
-                            worker,
-                            binningBox,
-                            quantityFunctor,
-                            axisTuple,
-                            userFunctorData,
-                            domainInfo,
-                            extents);
+                        auto const superCellIdx = mapper.getSuperCellIndex(mappedIdx);
+                        auto const physicalSuperCellIdx = superCellIdx - mapper.getGuardingSuperCells();
+                        auto const functorCell = FunctorCell<AtomicOp, decltype(hierarchy)>{};
+                        forEachCell(
+                            [&](int32_t const linearCellIdx)
+                            {
+                                auto const localCellIndex = pmacc::math::mapToND(SuperCellSize::toRT(), linearCellIdx);
+                                domainInfo.fillDeviceData(physicalSuperCellIdx, localCellIndex);
+                                functorCell(
+                                    worker,
+                                    bins,
+                                    quantityFunctor,
+                                    axisTuple,
+                                    userFunctorData,
+                                    domainInfo,
+                                    extents);
+                            });
                     });
             }
         };
