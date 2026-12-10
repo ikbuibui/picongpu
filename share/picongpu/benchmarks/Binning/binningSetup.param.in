@@ -1,0 +1,70 @@
+#pragma once
+
+#include "picongpu/defines.hpp"
+#include "picongpu/plugins/binning/binnerPlugin.hpp"
+
+#include <cstdint>
+#include <cstdlib>
+
+namespace picongpu::plugins::binning
+{
+    inline void getBinning(BinningCreator& creator)
+    {
+        constexpr uint32_t steps = @STEPS@;
+        constexpr int32_t cellsX = @GRID_X@;
+        constexpr uint32_t cellBins = @BINS@;
+
+        auto const time = [] ALPAKA_FN_ACC(auto const&, auto const& domain, auto const&) -> uint32_t
+        { return domain.currentStep; };
+        auto const cell = [] ALPAKA_FN_ACC(auto const&, auto const& domain, auto const& particle) -> int32_t
+        { return getParticlePosition<DomainOrigin::GLOBAL>(domain, particle).x(); };
+        auto const energy = [] ALPAKA_FN_ACC(auto const&, auto const&, auto const& particle) -> float_X
+        {
+            auto const weighting = particle[weighting_];
+            auto const mass = picongpu::traits::attribute::getMass(weighting, particle);
+            return KinEnergy<>()(particle[momentum_], mass) / weighting;
+        };
+
+        auto const axes = [&]
+        {
+#if @HOT@
+            // Every particle in a launch targets the same bin. Include step `steps` as well as step zero.
+            return createTuple(axis::createLinear(
+                axis::AxisSplitting(axis::Range<uint32_t>{0, steps + 1}, steps + 1, false),
+                createFunctorDescription<uint32_t>(time, "step")));
+#else
+            auto const x = axis::createLinear(
+                axis::AxisSplitting(axis::Range<int32_t>{0, cellsX}, cellBins, true),
+                createFunctorDescription<int32_t>(cell, "cellX"));
+#    if @MIXED@
+            std::array<double, numUnits> units{};
+            units[SIBaseUnits::length] = 2.;
+            units[SIBaseUnits::mass] = 1.;
+            units[SIBaseUnits::time] = -2.;
+            auto const maxEnergy = static_cast<float_X>(sim.si.conv().eV2Joule(100.0e6));
+            auto const e = axis::createLinear(
+                axis::AxisSplitting(axis::Range<float_X>{0.0_X, maxEnergy}, 800, true),
+                createFunctorDescription<float_X>(energy, "energy", units));
+            return createTuple(x, e);
+#    else
+            return createTuple(x);
+#    endif
+#endif
+        }();
+
+        auto const weight = [] ALPAKA_FN_ACC(auto const&, auto const&, auto const& particle) -> float_X
+        {
+            return static_cast<float_X>(particle[weighting_] / sim.unit.typicalNumParticlesPerMacroParticle());
+        };
+        // Preflight dumps each launch for correctness and skew checks. Timed runs dump once, after the last launch.
+        uint32_t const dumpPeriod = std::getenv("PIC_BINNING_BENCH_VALIDATE") ? 1u : steps + 1;
+        creator.addParticleBinner(
+                   "binningBench",
+                   axes,
+                   createSpeciesTuple(PMACC_CSTRING("e"){}),
+                   createFunctorDescription<float_X>(weight, "weighted particles"))
+            .setNotifyPeriod("1")
+            .setDumpPeriod(dumpPeriod)
+            .setOpenPMDExtension("h5");
+    }
+} // namespace picongpu::plugins::binning

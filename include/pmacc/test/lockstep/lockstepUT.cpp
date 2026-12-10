@@ -24,6 +24,7 @@
 #include <pmacc/Environment.hpp>
 #include <pmacc/lockstep.hpp>
 #include <pmacc/memory/buffers/HostDeviceBuffer.hpp>
+#include <pmacc/memory/tuple/STLTuple.hpp>
 #include <pmacc/test/PMaccFixture.hpp>
 #include <pmacc/verify.hpp>
 
@@ -292,4 +293,69 @@ TEST_CASE("lockstep kernel", "[iota]")
 
     // execute all tests
     std::apply([&](auto&... x) { (..., runTest(x)); }, testsFunctions);
+}
+
+namespace
+{
+    template<typename T>
+    struct TupleKernelArgument
+    {
+        struct Getter
+        {
+        } getter;
+
+        struct Range
+        {
+            T min;
+            T max;
+
+            constexpr Range(T lo, T hi) : min(lo), max(hi)
+            {
+            }
+        } range;
+
+        uint32_t bins;
+        T scale;
+        bool overflow;
+
+        constexpr TupleKernelArgument(T lo, T hi, uint32_t n, T s, bool extra)
+            : range(lo, hi)
+            , bins(n)
+            , scale(s)
+            , overflow(extra)
+        {
+        }
+    };
+} // namespace
+
+TEST_CASE("tuple kernel arguments preserve the second element after a padded element", "[lockstep][tuple]")
+{
+    using namespace pmacc;
+    namespace tuple = pmacc::memory::tuple;
+
+    // Model the mixed linear-axis arguments: the bool at the end of the first element leaves tail padding.
+    auto const axes = tuple::make_tuple(
+        TupleKernelArgument<uint32_t>{0, 26, 26, 26, false},
+        TupleKernelArgument<float>{1.0f, 5.0f, 800, 200.0f, true});
+    auto result = HostDeviceBuffer<float, DIM1>(DataSpace<DIM1>{5});
+
+    auto const readAxes = [] ALPAKA_FN_ACC(auto const&, auto data, auto const& args)
+    {
+        auto const& first = tuple::get<0>(args);
+        auto const& second = tuple::get<1>(args);
+        data[0] = static_cast<float>(first.bins);
+        data[1] = static_cast<float>(second.bins);
+        data[2] = second.range.min;
+        data[3] = second.range.max;
+        data[4] = second.scale;
+    };
+    PMACC_LOCKSTEP_KERNEL(readAxes).config<1u>(1)(result.getDeviceBuffer().getDataBox(), axes);
+    result.deviceToHost();
+
+    auto const* values = result.getHostBuffer().data();
+    CHECK(values[0] == 26.0f);
+    CHECK(values[1] == 800.0f);
+    CHECK(values[2] == 1.0f);
+    CHECK(values[3] == 5.0f);
+    CHECK(values[4] == 200.0f);
 }
